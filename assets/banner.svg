@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="WirePulse — Deterministic terminal speed tests and local history">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A1120"/>
+      <stop offset="55%" stop-color="#0E182B"/>
+      <stop offset="100%" stop-color="#111F38"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="pulseFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E3354" stroke-width="0.7" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <!-- Base container -->
+  <rect x="0" y="0" width="1200" height="300" rx="18" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="300" rx="18" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="17" fill="none" stroke="#253E63" stroke-width="1.5"/>
+  <rect x="44" y="0" width="1112" height="3" fill="url(#accentBar)" opacity="0.9"/>
+
+  <!-- Left brand icon mark -->
+  <g transform="translate(56, 74)">
+    <rect x="0" y="0" width="120" height="120" rx="24" fill="#101D34" stroke="#2B4973" stroke-width="2"/>
+    <path d="M 16 68 L 36 68 L 46 34 L 58 90 L 72 44 L 83 68 L 104 68"
+          fill="none" stroke="url(#pulse)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="104" cy="68" r="5.5" fill="#34D399"/>
+    <circle cx="16" cy="68" r="4.5" fill="#38BDF8"/>
+  </g>
+
+  <!-- Title and subtitle -->
+  <g transform="translate(206, 94)">
+    <text x="0" y="0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+          font-size="13" font-weight="600" letter-spacing="2.6" fill="#7DD3FC">TEMPEXTAI · NETWORK INSTRUMENT</text>
+    <text x="0" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+          font-size="62" font-weight="800" letter-spacing="-1.2" fill="#F1F5F9">WirePulse</text>
+    <text x="2" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+          font-size="19" font-weight="400" fill="#94A3B8">Deterministic terminal speed tests, loaded latency, and local SQLite history.</text>
+    <!-- Capability pills -->
+    <g transform="translate(0, 124)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="600">
+      <rect x="0" y="0" width="166" height="28" rx="6" fill="#132440" stroke="#284770"/>
+      <text x="83" y="18.5" text-anchor="middle" fill="#7DD3FC">Zero Auto-Transfers</text>
+
+      <rect x="178" y="0" width="144" height="28" rx="6" fill="#112A32" stroke="#23575C"/>
+      <text x="250" y="18.5" text-anchor="middle" fill="#6EE7B7">Loaded Latency</text>
+
+      <rect x="334" y="0" width="146" height="28" rx="6" fill="#1D1E3A" stroke="#3E3B75"/>
+      <text x="407" y="18.5" text-anchor="middle" fill="#C4B5FD">CI / SLA Gates</text>
+
+      <rect x="492" y="0" width="142" height="28" rx="6" fill="#17243A" stroke="#2E4566"/>
+      <text x="563" y="18.5" text-anchor="middle" fill="#CBD5E1">Rust 2024 · TUI</text>
+    </g>
+  </g>
+
+  <!-- Right-side stylized live telemetry card -->
+  <g transform="translate(876, 52)">
+    <rect x="0" y="0" width="272" height="196" rx="14" fill="#0B1426" stroke="#243B5E" stroke-width="1.5"/>
+    <circle cx="18" cy="18" r="4" fill="#475569"/>
+    <circle cx="32" cy="18" r="4" fill="#475569"/>
+    <circle cx="46" cy="18" r="4" fill="#475569"/>
+    <text x="254" y="22" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="11" fill="#64748B">wirepulse v1.0.0</text>
+    <line x1="12" y1="34" x2="260" y2="34" stroke="#1E3354" stroke-width="1"/>
+
+    <!-- Mini KPI row -->
+    <text x="18" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#7DD3FC">PING</text>
+    <text x="18" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F8FAFC">16.9 ms</text>
+
+    <text x="108" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#34D399">DOWN</text>
+    <text x="108" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F8FAFC">349 Mbps</text>
+
+    <text x="204" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#C4B5FD">UP</text>
+    <text x="204" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F8FAFC">74.6</text>
+
+    <!-- Waveform plot -->
+    <path d="M 18 158 L 18 136 L 44 128 L 70 132 L 96 112 L 122 118 L 148 104 L 174 108 L 200 96 L 226 102 L 254 92 L 254 158 Z"
+          fill="url(#pulseFill)"/>
+    <path d="M 18 136 L 44 128 L 70 132 L 96 112 L 122 118 L 148 104 L 174 108 L 200 96 L 226 102 L 254 92"
+          fill="none" stroke="url(#pulse)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="254" cy="92" r="4" fill="#A78BFA"/>
+
+    <line x1="18" y1="164" x2="254" y2="164" stroke="#1E3354" stroke-width="1"/>
+    <text x="18" y="182" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">R Run · E Route · I Insights · W Save</text>
+  </g>
+</svg>

@@ -1,0 +1,40 @@
+name: Bug report
+description: Report unexpected behavior, wrong measurements, or a terminal rendering defect.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Never paste private IP addresses, ISP names, location strings, raw databases,
+        or credentials. Run `wirepulse support-summary --offline` to generate a
+        redacted diagnostic block.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Expected vs. actual behavior
+      description: Describe what you expected to happen and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, flags, and terminal size if using the dashboard.
+      placeholder: |
+        wirepulse run --offline --dry-run --size 50 --route hil
+    validations:
+      required: true
+  - type: textarea
+    id: support
+    attributes:
+      label: Redacted support summary
+      description: Output of `wirepulse support-summary --offline` (optional).
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Operating system and terminal
+      placeholder: macOS 15 arm64 / Ghostty, Ubuntu 24.04 x86_64 / tmux, Windows 11 / Windows Terminal
+    validations:
+      required: true

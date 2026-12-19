@@ -1,0 +1,104 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/core",
+  "crates/engine",
+  "crates/opentui-term-sys",
+  "crates/dashboard",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+authors = ["Tempext Corporation <no-reply@tempext.com>"]
+repository = "https://github.com/TempextAI/wirepulse"
+publish = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "signal",
+  "time",
+  "sync",
+  "net",
+] }
+wirepulse-core = { version = "1.0.0", path = "crates/core" }
+wirepulse-engine = { version = "1.0.0", path = "crates/engine" }
+wirepulse-dashboard = { version = "1.0.0", path = "crates/dashboard" }
+opentui-term-sys = { version = "1.0.0", path = "crates/opentui-term-sys" }
+tempfile = "3"
+
+[package]
+name = "wirepulse"
+description = "WirePulse — deterministic terminal speed tests, loaded latency, and local SQLite history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords = ["speedtest", "network", "terminal", "tui", "latency"]
+categories = ["command-line-utilities", "network-programming"]
+readme = "README.md"
+default-run = "wirepulse"
+
+[[bin]]
+name = "wirepulse"
+path = "crates/cli/main.rs"
+
+[features]
+default = ["tui"]
+tui = ["dep:wirepulse-dashboard"]
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff = "0.2"
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
+clap_mangen = "0.3"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+wirepulse-core.workspace = true
+wirepulse-dashboard = { workspace = true, optional = true }
+wirepulse-engine.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-gnu]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-x86_64-pc-windows-gnu.zip"
+bin-dir = "{ name }-v{ version }-x86_64-pc-windows-gnu/{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

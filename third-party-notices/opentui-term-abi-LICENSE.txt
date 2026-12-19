@@ -1,0 +1,16 @@
+OpenTUI Terminal C-ABI Library (opentui-term-abi) — Binary Redistribution Notice
+Copyright (c) 2026 Tempext Corporation <no-reply@tempext.com>
+
+The prebuilt `opentui-term-abi` static library archives (`libopentui_term_abi.a`
+and `opentui_term_abi.lib`) distributed alongside WirePulse releases are
+proprietary binary libraries owned by Tempext Corporation.
+
+Permission is granted to link the unmodified prebuilt `opentui-term-abi`
+binary library into WirePulse builds and to redistribute the resulting
+WirePulse binaries provided that this notice is retained. No right is
+granted to reverse engineer, decompile, disassemble, or extract proprietary
+source code from the binary library except to the extent permitted by
+applicable law.
+
+WirePulse source builds using `--no-default-features` do not require or
+link `opentui-term-abi`.

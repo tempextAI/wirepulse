@@ -1,0 +1,113 @@
+# CLI Reference
+
+Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with no subcommand opens the interactive dashboard when stdin and stdout are terminals and no one-shot output format is requested.
+
+| Command or flag | Effect |
+| --- | --- |
+| `--offline` | Disable all network tests and connectivity probes. |
+| `routes` | List destinations, upload limits, and a local time-zone suggestion without sending any network probe. Add `--json` for scripts. |
+| `--route ID` | Select a fixed endpoint (`cloudflare`, `hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) for a session, or filter `history` by route ID. Regional routes cannot be combined with `--fallback`. |
+| `--ipv4`, `--ipv6` | Constrain measurement sockets to IPv4 or IPv6 (mutually exclusive). |
+| `--dry-run` | Preview the planned payload, IP family, retry policy, echo cap, and loaded-latency probe budget without sending traffic or writing files. |
+| `--loaded-latency` | Probe HTTP latency during transfers on direct Cloudflare runs without `--fallback` (at most 10 zero-byte probes per direction). |
+| `--history [N]`, `history [N]` | Show the latest `N` saved runs (default 20, `0` for all). Combine with `--since`, `--until`, `--route`, `--offset`, and `--csv --csv-full`. |
+| `history prune --before TS` | Delete saved rows strictly earlier than `YYYY-MM-DD[ HH:MM]` and run `VACUUM`. Requires `--save` (use `--dry-run` to preview). |
+| `config show [--json]` | Print every active setting and its provenance (`cli`, `env`, `config.json`, `sqlite`, or `default`) without modifying disk. |
+| `--config PATH` | Load a specific JSON configuration file (overrides `WIREPULSE_CONFIG`; fails if missing). |
+| `support-summary [--json]` | Print a redacted offline diagnostic block omitting IPs, ISP, location, edge, interface, VPN, exact timestamps, and file paths. |
+| `--cli`, `run` | Run one test. Use `--timeout-ms` (`1`–`120000` ms) and optional `--ndjson --stream` for live progress events. |
+| `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, `--max-loaded-delta` | Assert CI/SLA thresholds on one-shot runs or the latest matching history row. Exits `1` on breach. |
+| `--simple`, `--json`, `--ndjson`, `--csv` | Select one-shot output format, or export saved history when paired with `history` / `--history`. |
+| `--format pretty` | Human-readable one-shot report. Use `--format tui` to require dashboard mode. |
+| `--doctor`, `doctor` | Check SQLite storage and terminal support. Add `--offline` to skip Cloudflare's zero-byte reachability probe. |
+| `--save` | Automatically save completed results (and dashboard preference changes) for this invocation only. |
+| `--no-save` | Block all history and preference writes, including manual saves, pruning, and `init`. Conflicts with `--save`. |
+| `init` | Create or open the SQLite database unless `--no-save` or `--dry-run` is set. Does not enable automatic saving. |
+| `version` | Print the binary version in a JSON envelope. |
+| `completions <shell>`, `--man` | Write shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`) or a troff manual page to stdout. |
+
+## Output envelopes and exit codes
+
+JSON output uses a `wirepulse.cli/v1` envelope containing `schema`, `tool`, `version`, `status`, `exit_code`, `ok`, and `payload`, while retaining top-level object fields for direct script access.
+
+| Exit code | Meaning |
+| ---: | --- |
+| `0` | Success (including clean `BrokenPipe` exit when piped to `head`). |
+| `1` | Health check failed or an SLA threshold assertion was breached. |
+| `2` | Invalid arguments, bad config/timestamp, or runtime failure. |
+| `3` | Policy denial (`--offline` network block or missing `--save` on destructive maintenance). |
+| `130` | Interrupted by `Ctrl-C` (`SIGINT`). |
+| `143` | Terminated by `SIGTERM` on Unix. |
+
+## Configuration and precedence
+
+Settings resolve in strict order: **CLI flags → environment variables → `config.json` → SQLite preferences → built-in defaults**. Inspect active values and provenance with `wirepulse config show --offline`.
+
+- `--config PATH` or `WIREPULSE_CONFIG` selects the JSON file (default `~/.wirepulse/config.json`). Unknown JSON keys fail with the file path.
+- `--theme` and `WIREPULSE_THEME` select one of eight WCAG AA themes: `default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`.
+- `NO_COLOR`, `CLICOLOR_FORCE`, and `TERM=dumb` follow standard terminal conventions; `--color` and `--no-color` override them.
+
+Example `~/.wirepulse/config.json`:
+
+```json
+{"size":25,"theme":"default","privacy":true,"color":true,"unicode":true}
+```
+
+## Saving, clearing, and pruning history
+
+**Automatic saving is off by default.** Opening the dashboard and changing themes or routes does not create a database.
+
+- **Manual single-run save:** Press **W**, confirm whether profile details are included, and press **Enter** (**Esc** cancels).
+- **Session auto-save:** Start with `wirepulse --save` or `wirepulse run --save`.
+- **Read-only mode:** Start with `wirepulse --no-save` to block all writes.
+- **Delete one row:** With `--save`, select a row and press **D**, then **Enter**.
+- **Clear view / clear history:** Press **X**, check the count, and press **Enter**. Only `--save` sessions delete stored rows (with `PRAGMA secure_delete = ON` and `VACUUM`).
+- **Date-based pruning:** Preview with `wirepulse history prune --before 2026-06-01 --dry-run`, then execute with `--save`.
+
+## Routes, payloads, and loaded latency
+
+| `--size` | Download | Upload (Cloudflare) | Upload (Regional / Fallback) |
+| ---: | ---: | ---: | ---: |
+| `25` | 25 MB | 10 MB | 10 MB |
+| `50` | 50 MB | 20 MB | 15 MB |
+| `100` | 100 MB | 25 MB | 15 MB |
+
+| Route ID | Latency & Download | Upload |
+| --- | --- | --- |
+| `cloudflare` | Cloudflare edge (default) | Cloudflare |
+| `hil` | Hillsboro, OR (`hil-speed.hetzner.com`) | Los Angeles (`laxspeed.sharktech.net`) |
+| `ash` | Ashburn, VA (`ash-speed.hetzner.com`) | Chicago (`chispeed.sharktech.net`) |
+| `nbg1` | Nuremberg, DE (`nbg1-speed.hetzner.com`) | Prague (`speedtest.cesnet.cz`) |
+| `fsn1` | Falkenstein, DE (`fsn1-speed.hetzner.com`) | Prague (`speedtest.cesnet.cz`) |
+| `hel1` | Helsinki, FI (`hel1-speed.hetzner.com`) | Amsterdam (`amsspeed.sharktech.net`) |
+| `sin` | Singapore (`sin-speed.hetzner.com`) | Tokyo (`librespeed.a573.net`) |
+
+A test runs one warmup probe followed by four timed latency probes (median of the middle pair, jitter from adjacent deltas), then streams download and upload in 16 KiB upload chunks with a 20 s per-chunk stall timeout. Regional latency probes enforce HTTP 206 and exactly one returned byte; regional upload replies are capped at 64 KiB.
+
+With `--loaded-latency` (or **L** on direct Cloudflare), WirePulse sends up to 10 extra zero-byte HTTP probes per direction during active transfers, subtracting idle RTT from the loaded median when at least three samples complete.
+
+## Automation recipes
+
+```sh
+# Offline CI gate against latest saved run
+wirepulse --offline history 1 --json --min-down 100 --min-up 20 --max-ping 30 --max-jitter 5
+
+# Stream live NDJSON progress over IPv4
+wirepulse run --ipv4 --ndjson --stream
+
+# Filter saved regional history and export full diagnostics CSV
+wirepulse --offline history 50 --since 2026-12-01 --until 2026-12-31 --route hil --csv --csv-full
+
+# Generate a redacted issue-report block
+wirepulse --offline support-summary
+```
+
+## Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| `HTTP 403` during a Cloudflare test | Press **E** to choose a regional route, or relaunch with `--fallback` to permit one retry via Nuremberg/Prague. |
+| `OFFLINE` banner in dashboard | Quit with **Q** and relaunch without `--offline` when ready to run a test. |
+| Clipped display or `Resize to 40x12` | Enlarge the terminal to at least `40 × 12`, or run headless with `--cli` / `history`. |
+| Exit code `3` | A policy denied the operation (`--offline` blocked network use, or `history prune` requires `--save`). |
+| Corrupt SQLite warning in `--doctor` | Back up `~/.wirepulse/history.db` or pass `--db /path/to/new.db`. `support-summary` and `--doctor` remain safe to run. |

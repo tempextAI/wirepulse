@@ -1,0 +1,183 @@
+//! Direct-buffer OpenTUI frontend for WirePulse.
+//! The caller owns measurements, history, redaction, and all state transitions.
+
+use std::io::{self, IsTerminal};
+use std::time::Duration;
+
+use opentui_term_sys::{
+    ColorSupport, Surface, TerminalRenderer, terminal_size, terminal_size_or_default,
+};
+
+mod input;
+mod render;
+mod theme;
+
+pub use input::Key;
+pub use theme::THEMES;
+
+/// One saved run. Detail values, like profile values, are ready for display.
+#[derive(Clone, Default)]
+pub struct Row {
+    pub tested_at: String,
+    pub ping_ms: f64,
+    pub download_mbps: f64,
+    pub upload_mbps: f64,
+    pub jitter_ms: f64,
+    pub route: String,
+    pub size: String,
+    pub details: Vec<(String, String)>,
+}
+
+/// The host supplies only approved endpoints. Choosing one never starts a run.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub download: &'static str,
+    pub upload: &'static str,
+    pub up_mb: u32,
+    pub suggested: bool,
+}
+
+#[derive(Clone)]
+pub struct RouteMenu {
+    pub basis: String,
+    pub choices: Vec<Endpoint>,
+    pub cursor: usize,
+    pub current: &'static str,
+}
+
+/// One scrollable report, prepared with the current privacy setting.
+#[derive(Default)]
+pub struct Insights {
+    pub lines: Vec<(String, String)>,
+    pub offset: usize,
+}
+
+/// Lifecycle phase for the dashboard view.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Ping,
+    Download,
+    Upload,
+    Done,
+    Error,
+}
+
+impl Phase {
+    pub fn from_engine(phase: &str) -> Self {
+        match phase {
+            "ping" => Self::Ping,
+            "download" => Self::Download,
+            "upload" => Self::Upload,
+            "done" => Self::Done,
+            "error" => Self::Error,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Ping | Self::Download | Self::Upload)
+    }
+}
+
+/// Snapshot for a single frame. History is newest first, samples oldest first.
+#[derive(Default)]
+pub struct View {
+    pub status: String,
+    pub phase: Phase,
+    pub progress: f64,
+    pub down_mb: u32,
+    pub up_mb: u32,
+    pub ping_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub download_mbps: Option<f64>,
+    pub upload_mbps: Option<f64>,
+    pub down_samples: Vec<f64>,
+    pub up_samples: Vec<f64>,
+    pub profile: Vec<(String, String)>,
+    pub history: Vec<Row>,
+    /// Completed unsaved run shown while `phase == Phase::Done`.
+    pub current: Option<Row>,
+    pub selected: usize,
+    pub theme: usize,
+    pub privacy: bool,
+    pub offline: bool,
+    /// History deletion and preference writes are disabled.
+    pub read_only: bool,
+    /// Allow a separate confirmation for one unsaved measurement.
+    pub manual_save: bool,
+    /// Timestamp of the completed, unsaved test, even while browsing history.
+    pub pending_save: Option<String>,
+    pub confirm_save: bool,
+    pub ascii: bool,
+    pub no_color: bool,
+    pub details: bool,
+    pub details_offset: usize,
+    pub help: bool,
+    pub latency_trends: bool,
+    pub confirm_delete: bool,
+    /// Number of saved results to delete, or visible results to hide in read-only mode.
+    pub confirm_clear: Option<usize>,
+    /// Proposed direct Cloudflare upload size in decimal MB.
+    pub confirm_load: Option<u32>,
+    pub routes: Option<RouteMenu>,
+    pub route_label: String,
+    pub fallback: bool,
+    pub regional: bool,
+    pub loaded_latency: bool,
+    /// Prior same-route and same-size medians: ping, download, upload.
+    pub typical: Option<[f64; 3]>,
+    pub insights: Option<Insights>,
+}
+
+/// Owns the terminal until dropped. Call `draw` again after an idle poll to
+/// reflect changes in terminal size even when there are no key events.
+pub struct Dashboard {
+    renderer: TerminalRenderer,
+    colors: ColorSupport,
+    input: input::Input,
+}
+
+impl Dashboard {
+    pub fn open() -> io::Result<Self> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "dashboard needs a terminal on stdin and stdout",
+            ));
+        }
+        let (width, height) = terminal_size_or_default();
+        let renderer = TerminalRenderer::open(width, height)?;
+        let colors = renderer.color_support();
+        let input = input::Input::new()?;
+        Ok(Self {
+            renderer,
+            colors,
+            input,
+        })
+    }
+
+    pub fn draw(&mut self, view: &View) -> io::Result<()> {
+        if let Ok(size) = terminal_size()
+            && size != self.renderer.size()
+        {
+            self.renderer.resize(size.0, size.1)?;
+        }
+        self.renderer.set_color_support(if view.no_color {
+            ColorSupport::None
+        } else {
+            self.colors
+        })?;
+        render::paint(&mut self.renderer, view);
+        self.renderer.present()
+    }
+
+    /// Wait for one command, a resize, or the timeout. Additional commands in
+    /// the same read remain queued; `Duration::ZERO` never waits for input.
+    pub fn poll(&mut self, timeout: Duration) -> io::Result<Option<Key>> {
+        self.input.poll(timeout, self.renderer.size())
+    }
+}

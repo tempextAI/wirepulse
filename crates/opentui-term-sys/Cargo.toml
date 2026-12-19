@@ -1,0 +1,19 @@
+[package]
+name = "opentui-term-sys"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+authors = ["Tempext Corporation <no-reply@tempext.com>"]
+repository = "https://github.com/TempextAI/wirepulse"
+publish = true
+description = "Versioned C-ABI bindings (v1) for the prebuilt OpenTUI terminal rendering static library"
+build = "build.rs"
+links = "opentui_term_abi"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"

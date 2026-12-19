@@ -1,0 +1,590 @@
+#![forbid(unsafe_code)]
+mod history;
+mod options;
+mod quality;
+mod report;
+mod routes;
+mod sla;
+mod support;
+#[cfg(feature = "tui")]
+mod ui;
+
+use crate::{
+    history::{Filter, History, Run},
+    options::{Action, ConfigAction, Format, HistoryAction, Options, SaveMode, Settings},
+    report::json_line,
+};
+use clap::{CommandFactory, Parser};
+use serde_json::json;
+use std::{
+    io::{self, IsTerminal},
+    process::ExitCode,
+    time::Duration,
+};
+use tokio::sync::watch;
+use wirepulse_core::{Grant, Route, VERSION};
+
+#[derive(Debug)]
+enum CliError {
+    Io(io::Error),
+    Db(rusqlite::Error),
+    Json(serde_json::Error),
+    Engine(wirepulse_engine::Error),
+    #[cfg(test)]
+    Timeout(tokio::time::error::Elapsed),
+    Join(tokio::task::JoinError),
+    Int(std::num::TryFromIntError),
+    #[cfg(test)]
+    Clap(clap::Error),
+    Message(String),
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => e.fmt(f),
+            Self::Db(e) => e.fmt(f),
+            Self::Json(e) => e.fmt(f),
+            Self::Engine(e) => e.fmt(f),
+            #[cfg(test)]
+            Self::Timeout(e) => e.fmt(f),
+            Self::Join(e) => e.fmt(f),
+            Self::Int(e) => e.fmt(f),
+            #[cfg(test)]
+            Self::Clap(e) => e.fmt(f),
+            Self::Message(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Db(e) => Some(e),
+            Self::Json(e) => Some(e),
+            Self::Engine(e) => Some(e),
+            #[cfg(test)]
+            Self::Timeout(e) => Some(e),
+            Self::Join(e) => Some(e),
+            Self::Int(e) => Some(e),
+            #[cfg(test)]
+            Self::Clap(e) => Some(e),
+            Self::Message(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for CliError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+impl From<rusqlite::Error> for CliError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(err)
+    }
+}
+impl From<serde_json::Error> for CliError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+impl From<wirepulse_engine::Error> for CliError {
+    fn from(err: wirepulse_engine::Error) -> Self {
+        Self::Engine(err)
+    }
+}
+#[cfg(test)]
+impl From<tokio::time::error::Elapsed> for CliError {
+    fn from(err: tokio::time::error::Elapsed) -> Self {
+        Self::Timeout(err)
+    }
+}
+impl From<tokio::task::JoinError> for CliError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self::Join(err)
+    }
+}
+impl From<std::num::TryFromIntError> for CliError {
+    fn from(err: std::num::TryFromIntError) -> Self {
+        Self::Int(err)
+    }
+}
+#[cfg(test)]
+impl From<clap::Error> for CliError {
+    fn from(err: clap::Error) -> Self {
+        Self::Clap(err)
+    }
+}
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
+impl From<&'static str> for CliError {
+    fn from(msg: &'static str) -> Self {
+        Self::Message(msg.to_owned())
+    }
+}
+
+type Result<T> = std::result::Result<T, CliError>;
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> ExitCode {
+    let args = Options::parse();
+    match dispatch(&args).await {
+        Ok(code) => code,
+        Err(CliError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(CliError::Json(e)) if e.io_error_kind() == Some(io::ErrorKind::BrokenPipe) => {
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if args.output.structured() {
+                if let Err(err) = report::response(&json!({"ok":false,"error":e.to_string()}), 2) {
+                    eprintln!("Output: {err}");
+                }
+            } else {
+                eprintln!("wirepulse: {e}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn denied(args: &Options, message: &str) -> Result<ExitCode> {
+    if args.output.structured() {
+        report::response(&json!({"ok": false, "error": message}), 3)?;
+    } else {
+        eprintln!("wirepulse: {message}");
+    }
+    Ok(ExitCode::from(3))
+}
+
+fn check_measurement(args: &Options) -> Result<()> {
+    args.sla.validate()?;
+    if args.ipv4 && args.ipv6 {
+        return Err("Choose --ipv4 or --ipv6, not both".into());
+    }
+    let is_history = args.history.is_some()
+        || matches!(args.command, Some(Action::History { action: None, .. }));
+    let is_prune = matches!(
+        args.command,
+        Some(Action::History {
+            action: Some(HistoryAction::Prune { .. }),
+            ..
+        })
+    );
+    let format = args.output.chosen();
+    let is_one_shot = args.cli
+        || matches!(args.command, Some(Action::Run))
+        || (args.command.is_none()
+            && args.history.is_none()
+            && !args.doctor
+            && format.is_some_and(|f| f != Format::Tui));
+    if args.stream && (!is_one_shot || format != Some(Format::Ndjson)) {
+        return Err("--stream requires --ndjson on a one-shot run".into());
+    }
+    if (args.since.is_some() || args.until.is_some() || args.offset > 0 || args.csv_full)
+        && !is_history
+    {
+        return Err("--since, --until, --offset and --csv-full apply only to history".into());
+    }
+    if args.csv_full && format != Some(Format::Csv) {
+        return Err("--csv-full requires --csv".into());
+    }
+    if args.sla.any() && (!is_one_shot && !is_history || is_prune) {
+        return Err("Threshold assertions apply only to one-shot runs and history".into());
+    }
+    if args.loaded_latency
+        && (args.fallback
+            || args.route.unwrap_or_default() != Route::Cloudflare
+            || args.doctor
+            || args.history.is_some()
+            || !matches!(args.command, None | Some(Action::Run)))
+    {
+        return Err("--loaded-latency needs a direct Cloudflare test without --fallback".into());
+    }
+    if let Some(route) = args.route {
+        if args.fallback && route != Route::Cloudflare {
+            return Err("Choose a regional --route or --fallback, not both".into());
+        }
+        if args.doctor
+            || is_prune
+            || !matches!(
+                args.command,
+                None | Some(
+                    Action::Run | Action::Routes | Action::History { .. } | Action::Config { .. }
+                )
+            )
+        {
+            return Err("--route applies only to tests, route previews, history and config".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_modes(args: &Options) -> Result<()> {
+    // Global flags on opposite sides of a subcommand can bypass Clap conflicts.
+    if args.save && args.no_save {
+        return Err("Choose --save or --no-save, not both".into());
+    }
+    if args.privacy && args.no_privacy {
+        return Err("Choose --privacy or --no-privacy, not both".into());
+    }
+    if args.color && args.no_color {
+        return Err("Choose --color or --no-color, not both".into());
+    }
+    if args.unicode && args.no_unicode {
+        return Err("Choose --unicode or --no-unicode, not both".into());
+    }
+    if args.output.count() > 1 {
+        return Err("Choose only one output format".into());
+    }
+    if args.man && (args.command.is_some() || args.cli || args.history.is_some() || args.doctor) {
+        return Err("Use --man without a command or another mode".into());
+    }
+    check_measurement(args)?;
+    if args.output.structured()
+        && (args.man || matches!(args.command, Some(Action::Completions { .. })))
+    {
+        return Err("Manual pages and completion scripts require text output".into());
+    }
+    if args.output.chosen() == Some(Format::Tui)
+        && (args.cli || args.history.is_some() || args.doctor || args.command.is_some())
+    {
+        return Err("Use --format tui without a command or another mode".into());
+    }
+    if args.command.is_some() && (args.cli || args.history.is_some() || args.doctor) {
+        return Err("Use a command or a mode flag, not both".into());
+    }
+    Ok(())
+}
+
+async fn dispatch(args: &Options) -> Result<ExitCode> {
+    check_modes(args)?;
+    if args.man {
+        clap_mangen::Man::new(Options::command()).render(&mut io::stdout())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    match args.command.as_ref() {
+        Some(Action::Version) => json_line(&json!({"ok":true,"version":VERSION}))?,
+        Some(Action::Completions { shell }) => clap_complete::generate(
+            *shell,
+            &mut Options::command(),
+            "wirepulse",
+            &mut io::stdout(),
+        ),
+        _ => return local(args).await,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn doctor(args: &Options) -> Result<ExitCode> {
+    let settings = Settings::load_without_prefs(args)?;
+    let (storage, storage_err) = match history::check(&settings.path) {
+        Ok(state) => (state, None),
+        Err(err) => ("error", Some(err.to_string())),
+    };
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let offline = args.offline || args.dry_run;
+    let (network, net_err) = if offline {
+        ("skipped", None)
+    } else {
+        match tokio::time::timeout(
+            settings.timeout.min(Duration::from_secs(8)),
+            wirepulse_engine::probe(),
+        )
+        .await
+        {
+            Ok(Ok(())) => ("ok", None),
+            Ok(Err(err)) => ("error", Some(err.to_string())),
+            Err(_) => ("timeout", Some("Diagnostics probe timed out".into())),
+        }
+    };
+    if let Some(error) = storage_err.or(net_err) {
+        json_line(
+            &json!({"ok":false,"version":VERSION,"sqlite":storage,"terminal":terminal,"network":network,"error":error}),
+        )?;
+        return Ok(ExitCode::FAILURE);
+    }
+    json_line(
+        &json!({"ok":true,"version":VERSION,"sqlite":storage,"terminal":terminal,"network":network}),
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn prune_history(args: &Options, settings: &Settings, before: &str) -> Result<ExitCode> {
+    if args.no_save {
+        return denied(args, "--no-save forbids pruning history");
+    }
+    if args.dry_run {
+        let would_delete = history::prune_preview(&settings.path, before)?;
+        if args.output.structured() {
+            json_line(&json!({
+                "ok": true,
+                "dry_run": true,
+                "before": before,
+                "would_delete": would_delete,
+                "deleted": 0,
+            }))?;
+        } else {
+            use std::io::Write;
+            let mut out = io::stdout().lock();
+            writeln!(out, "Would delete {would_delete} row(s) before {before}.")?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if settings.save != SaveMode::Automatic {
+        return denied(
+            args,
+            "Pruning history requires --save (or use --dry-run to preview)",
+        );
+    }
+    let deleted = history::prune_before(&settings.path, before)?;
+    if args.output.structured() {
+        json_line(&json!({
+            "ok": true,
+            "before": before,
+            "deleted": deleted,
+        }))?;
+    } else {
+        use std::io::Write;
+        let mut out = io::stdout().lock();
+        writeln!(out, "Deleted {deleted} row(s) before {before}.")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_cli_measurement(
+    args: &Options,
+    settings: &Settings,
+    format: Option<Format>,
+) -> Result<ExitCode> {
+    if args.offline {
+        return denied(args, "Offline mode forbids network tests");
+    }
+    let grant = Grant::for_route(
+        settings.size,
+        settings.private,
+        settings.fallback,
+        settings.timeout,
+        settings.route,
+    )?
+    .with_ip_family(settings.ip_family);
+    let grant = if settings.loaded_latency {
+        grant.with_loaded_latency()?
+    } else {
+        grant
+    };
+    let mode = if args.stream {
+        ProgressMode::NdjsonStream
+    } else if matches!(format, None | Some(Format::Pretty))
+        && !settings.quiet
+        && io::stderr().is_terminal()
+    {
+        ProgressMode::Interactive {
+            plain: settings.ascii || settings.no_color,
+        }
+    } else {
+        ProgressMode::Quiet
+    };
+    let result = match run_one_shot(grant, mode).await? {
+        OneShot::Done(result) => *result,
+        OneShot::Interrupted(code) => {
+            if args.stream {
+                report::stream_cancelled(code)?;
+            }
+            return Ok(ExitCode::from(code));
+        }
+    };
+    let mut run = Run::now(result);
+    if settings.private {
+        run.redact();
+    }
+    if settings.save == SaveMode::Automatic {
+        run.id = History::open(&settings.path)?.save(&run)?;
+    }
+    let passed = report::result(
+        &run,
+        settings,
+        format.unwrap_or_default(),
+        &args.sla,
+        args.stream,
+    )?;
+    Ok(if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+async fn local(args: &Options) -> Result<ExitCode> {
+    if args.doctor || matches!(args.command, Some(Action::Doctor)) {
+        return doctor(args).await;
+    }
+    let format = args.output.chosen();
+    if matches!(args.command, Some(Action::SupportSummary)) {
+        let settings = Settings::load_without_prefs(args)?;
+        support::print(&settings, format.unwrap_or_default())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let settings = Settings::load(args)?;
+    if matches!(
+        args.command,
+        Some(Action::Config {
+            action: ConfigAction::Show
+        })
+    ) {
+        report::config_show(&settings, format.unwrap_or_default())?;
+    } else if matches!(args.command, Some(Action::Routes)) {
+        routes::list(&settings, args.output.structured())?;
+    } else if matches!(args.command, Some(Action::Init)) {
+        let initialize = !args.dry_run && !args.no_save;
+        if initialize {
+            History::open(&settings.path)?;
+        }
+        json_line(&json!({"ok":true,"created_or_opened":initialize}))?;
+    } else if let Some(Action::History {
+        action: Some(HistoryAction::Prune { before }),
+        ..
+    }) = args.command.as_ref()
+    {
+        return prune_history(args, &settings, before);
+    } else if let Some(limit) = args.history.or(match args.command {
+        Some(Action::History {
+            limit,
+            action: None,
+        }) => Some(limit),
+        _ => None,
+    }) {
+        let filter = Filter {
+            since: args.since.clone(),
+            until: args.until.clone(),
+            route: args.route,
+            offset: args.offset,
+        };
+        let passed = report::history(
+            &settings,
+            limit,
+            format.unwrap_or_default(),
+            &filter,
+            args.csv_full,
+            &args.sla,
+        )?;
+        return Ok(if passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    } else if args.dry_run {
+        report::preview(&settings)?;
+    } else if args.cli
+        || format.is_some_and(|f| f != Format::Tui)
+        || matches!(args.command, Some(Action::Run))
+    {
+        return run_cli_measurement(args, &settings, format).await;
+    } else {
+        #[cfg(feature = "tui")]
+        {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err("Use a terminal for the dashboard, --cli for a test, or --help".into());
+            }
+            ui::run(settings).await?;
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            return Err(
+                "This headless build omits the interactive dashboard (`--no-default-features`). Use `run`, `--cli`, `history`, or download a prebuilt binary."
+                    .into(),
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Clone, Copy)]
+enum ProgressMode {
+    Quiet,
+    Interactive { plain: bool },
+    NdjsonStream,
+}
+
+enum OneShot {
+    Done(Box<wirepulse_core::Measurement>),
+    Interrupted(u8),
+}
+
+async fn wait_interrupt() -> io::Result<u8> {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        return tokio::select! {
+            res = tokio::signal::ctrl_c() => res.map(|()| 130),
+            _ = term.recv() => Ok(143),
+        };
+    }
+    tokio::signal::ctrl_c().await.map(|()| 130)
+}
+
+async fn run_one_shot(grant: Grant, mode: ProgressMode) -> Result<OneShot> {
+    use std::io::Write;
+    const MAX_ONE_SHOT_UPDATES: usize = 65_536;
+    let (tx, mut rx) = watch::channel(Default::default());
+    let mut measure = std::pin::pin!(grant.run(tx));
+    let mut stop_signal = std::pin::pin!(wait_interrupt());
+    let mut watching = !matches!(mode, ProgressMode::Quiet);
+    let mut updates = 0usize;
+    let mut drew = false;
+    let outcome = loop {
+        if updates >= MAX_ONE_SHOT_UPDATES {
+            watching = false;
+        }
+        tokio::select! {
+            stop = &mut stop_signal => {
+                let code = stop?;
+                break Ok(OneShot::Interrupted(code));
+            }
+            result = &mut measure => break result.map(|m| OneShot::Done(Box::new(m))).map_err(Into::into),
+            changed = rx.changed(), if watching => {
+                if changed.is_ok() {
+                    updates = updates.saturating_add(1);
+                    let p = rx.borrow_and_update().clone();
+                    match mode {
+                        ProgressMode::Quiet => {}
+                        ProgressMode::NdjsonStream => {
+                            report::stream_progress(&p)?;
+                        }
+                        ProgressMode::Interactive { plain } => {
+                            let ratio = if p.progress.is_finite() { p.progress.clamp(0.0, 1.0) } else { 0.0 };
+                            let pct = format!("{:>3.0}", ratio * 100.0);
+                            let mut err = io::stderr().lock();
+                            if plain {
+                                let msg: String = p.status.chars().take(31).collect();
+                                drop(write!(err, "\r[{pct}%] {msg:<31}"));
+                            } else {
+                                drop(write!(err, "\r\x1b[2K[{pct}%] {}", p.status));
+                            }
+                            drop(err.flush());
+                            drew = true;
+                        }
+                    }
+                } else {
+                    watching = false;
+                }
+            }
+        }
+    };
+    if let ProgressMode::Interactive { plain } = mode
+        && drew
+    {
+        let mut err = io::stderr().lock();
+        if plain {
+            drop(write!(err, "\r{}\r", " ".repeat(38)));
+        } else {
+            drop(write!(err, "\r\x1b[2K"));
+        }
+        drop(err.flush());
+    }
+    outcome
+}

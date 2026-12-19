@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="WirePulse icon">
+  <defs>
+    <linearGradient id="iconBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1324"/>
+      <stop offset="100%" stop-color="#142642"/>
+    </linearGradient>
+    <linearGradient id="iconPulse" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#iconBg)" stroke="#2A4A75" stroke-width="3"/>
+  <path d="M 18 70 L 38 70 L 49 34 L 62 94 L 77 45 L 89 70 L 110 70"
+        fill="none" stroke="url(#iconPulse)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="18" cy="70" r="4.5" fill="#38BDF8"/>
+  <circle cx="110" cy="70" r="5.5" fill="#34D399"/>
+</svg>

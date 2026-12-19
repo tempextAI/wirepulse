@@ -1,0 +1,28 @@
+name: Feature request
+description: Propose a focused improvement to the CLI, dashboard, exports, or Rust SDK.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or measurement gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe flags, output format, or keyboard controls. Note any network or storage impact.
+    validations:
+      required: true
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Design boundaries
+      options:
+        - label: This feature does not transfer data automatically on startup or in CI.
+          required: true
+        - label: This feature preserves manual-save defaults and privacy redaction.
+          required: true

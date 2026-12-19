@@ -1,0 +1,263 @@
+![WirePulse](assets/banner.svg)
+
+`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `131 workspace tests` · `0 copyleft-only dependencies` · `6.93 MB macOS arm64 binary`
+
+WirePulse measures latency, jitter, download speed, upload speed, and latency under load from your terminal. Opening the dashboard never transfers test data or creates files. You choose the route, IP family, and payload budget before every run, keep results in local SQLite only when you approve, and enforce network budgets in scripts with structured JSON, NDJSON streams, and CI/SLA exit codes.
+
+[Demo & Screenshots](#demo-and-screenshots) · [Capabilities](#capabilities) · [Architecture](#architecture) · [Footprint](#verified-footprint) · [Installation](#installation) · [Getting Started](#getting-started) · [CLI Reference](guides/cli.md) · [Rust SDK](#rust-sdk) · [Verification](#verification)
+
+---
+
+## Demo and Screenshots
+
+All captures below show the real `wirepulse` dashboard running offline against 12 synthetic SQLite runs (`192.0.2.x` RFC 5737 test addresses). Zero live network data is shown.
+
+### Interactive Walkthrough
+
+![Animated walkthrough of WirePulse cycling through the interactive dashboard, route picker, payload budget selector, run insights, run details, and WCAG AA themes](assets/demo.gif)
+
+### Visual Tour
+
+**Interactive Dashboard (`84 × 44`)** — Selected download (`349.28 Mbps`) is `8.4%` above the median of 11 prior matching runs. Paired download and upload braille plots scale independently.
+
+![Main WirePulse dashboard with latency, download, and upload cards, paired braille speed trends, connection profile, and history table](assets/dashboard.png)
+
+| View | Preview |
+| --- | --- |
+| **Compact Layout (`80 × 24`)**<br>Sparklines replace full braille charts while keeping metrics, profile, and history controls on screen. Minimum terminal size is `40 × 12`. | ![Compact 80x24 WirePulse dashboard with dual sparklines](assets/dashboard-compact.png) |
+| **Run Insights (`I`)**<br>Same-route personal baseline (`vs med`), directional hosts, transfer durations, accounted bytes, loaded latency (`+12.0 ms` down / `+71.0 ms` up), and best/median/worst history ranges. | ![Run insights modal showing personal baseline, loaded latency deltas, and history ranges](assets/dashboard-insights.png) |
+| **Route Picker (`E`)**<br>Compare direct Cloudflare against six regional Hetzner + LibreSpeed routes with an offline local time-zone suggestion and zero discovery probes. | ![Route picker modal listing Cloudflare and six regional routes with a local time-zone hint](assets/dashboard-routes.png) |
+| **Run Details (`Enter`)**<br>Scrollable diagnostics and connection profile for any saved or just-completed unsaved test. | ![Run details overlay displaying full profile and timing diagnostics](assets/dashboard-details.png) |
+
+**Eight WCAG AA Themes (`C`)** — Every built-in palette (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) is tested to maintain `>= 4.5:1` text contrast across base, panel, and selection surfaces. Monochrome (`--no-color`) and ASCII (`--no-unicode`) modes are built in.
+
+![Four WirePulse themes side by side: default, catppuccin, tokyo-night, and solarized-light](assets/themes-gallery.png)
+
+---
+
+## Capabilities
+
+| Capability | Behavior |
+| --- | --- |
+| **Zero surprise transfers** | Startup, `routes`, `history`, `config show`, `support-summary`, `--dry-run`, and `--doctor --offline` send zero network packets. |
+| **Explicit payload budgets** | Choose `25/10`, `50/20`, or `100/25` MB presets before starting a test. Cancel immediately with `Esc` or `Ctrl-C`. |
+| **Multi-route testing** | Direct Cloudflare plus six regional routes (`hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) pairing Hetzner download hosts with nearby LibreSpeed upload hosts (15 MB upload cap, 64 KiB reply cap). |
+| **Latency under load** | Press **L** or pass `--loaded-latency` on direct Cloudflare to measure bufferbloat with up to 10 zero-byte probes per transfer direction. |
+| **Personal baselines & insights** | Compare any run against 3–20 earlier runs sharing identical hosts and payload budgets (`vs med`), without mixing unrelated routes. |
+| **Manual-save SQLite history** | Automatic saving is off by default. Press **W** then **Enter** to save one run, use `--save` for automatic writes, or `--no-save` to block all writes. Deletions scrub pages with `PRAGMA secure_delete = ON` and `VACUUM`. |
+| **CI / SLA assertions** | Gate scripts with `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, and `--max-loaded-delta` (exit code `1` on breach). |
+| **Automation & diagnostics** | Export filtered history (`--since`, `--until`, `--route`, `--offset`) as JSON, NDJSON, CSV, or extended `--csv --csv-full`. Stream live progress with `--ndjson --stream`, select `--ipv4`/`--ipv6`, inspect settings provenance with `config show`, and redact bug reports with `support-summary`. |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    T["Interactive TUI\n(wirepulse-dashboard)"] --> C["CLI & Controller\n(wirepulse)"]
+    S["Scripts & CI\n(JSON / NDJSON / SLA)"] --> C
+    C <--> H[("SQLite History\n(~/.wirepulse/history.db)")]
+    C -->|"Explicit start"| G["Single-Use Grant\n(wirepulse-core)"]
+    G --> E["HTTP Transfer Engine\n(wirepulse-engine)"]
+    E --> P["Cloudflare or\nRegional Route"]
+    E -->|"watch progress"| T
+    T --> ABI["Versioned C-ABI Staticlib\n(opentui-term-sys)"]
+
+    classDef local fill:#B5E8FFFF,color:#111418,stroke:#4292B5
+    classDef measure fill:#AFF4DDFF,color:#111418,stroke:#35987E
+    classDef abi fill:#DCCBFFFF,color:#111418,stroke:#8975BA
+    class T,C,S,H local
+    class G,E,P measure
+    class ABI abi
+```
+
+All measurement, storage, core SDK, and dashboard logic enforces `#![forbid(unsafe_code)]`. Raw C-ABI bindings live strictly inside `crates/opentui-term-sys`, and compiling with `--no-default-features` excludes the dashboard and binary library entirely.
+
+---
+
+## Verified Footprint
+
+Measured locally on macOS `arm64` (`wirepulse v1.0.0` release binary with full OpenTUI dashboard linked statically, bundled SQLite, and TLS): **6,932,320 bytes** on disk and **8,650,752 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
+
+| Command (`--offline`) | Output bytes | Median wall time |
+| --- | ---: | ---: |
+| `version` | 145 | 6.76 ms |
+| `doctor` | 265 | 6.43 ms |
+| `config show --json` | 1,821 | 6.20 ms |
+| `routes --json` | 2,297 | 7.01 ms |
+
+```mermaid
+xychart-beta
+    title "WirePulse v1.0.0 offline command latency (macOS arm64, median of 11 runs)"
+    x-axis [version, doctor, config-show, routes]
+    y-axis "Median ms" 0 --> 12
+    bar [6.76, 6.43, 6.20, 7.01]
+```
+
+---
+
+## Installation
+
+See the complete [Installation Guide](guides/install.md) for platform checksums, macOS notarization details, Windows PowerShell setup, shell completions, manual page installation, and uninstall steps.
+
+### Supported Prebuilt Binaries (`v1.0.0`)
+
+Every release ships standalone binaries (full interactive TUI included) alongside `SHA256SUMS.txt`:
+
+| Platform | Target triple | Archive |
+| --- | --- | --- |
+| macOS Universal (Apple Silicon + Intel) | `universal-apple-darwin` | `WirePulse-v1.0.0-macos-universal.dmg` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `wirepulse-v1.0.0-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `wirepulse-v1.0.0-x86_64-apple-darwin.tar.gz` |
+| Linux `x86_64` (static, zero glibc deps) | `x86_64-unknown-linux-musl` | `wirepulse-v1.0.0-x86_64-unknown-linux-musl.tar.gz` |
+| Linux `aarch64` (static, zero glibc deps) | `aarch64-unknown-linux-musl` | `wirepulse-v1.0.0-aarch64-unknown-linux-musl.tar.gz` |
+| Linux `x86_64` (glibc) | `x86_64-unknown-linux-gnu` | `wirepulse-v1.0.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux `aarch64` (glibc) | `aarch64-unknown-linux-gnu` | `wirepulse-v1.0.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows `x86_64` | `x86_64-pc-windows-gnu` | `wirepulse-v1.0.0-x86_64-pc-windows-gnu.zip` |
+| FreeBSD `x86_64` | `x86_64-unknown-freebsd` | `wirepulse-v1.0.0-x86_64-unknown-freebsd.tar.gz` |
+
+### Installers & Package Managers
+
+```sh
+# macOS / Linux / FreeBSD — checksum-verified shell installer
+curl -fsSLO https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/install.sh
+sh install.sh
+
+# Any platform — cargo-binstall directly from GitHub Releases
+cargo binstall --git https://github.com/TempextAI/wirepulse wirepulse
+```
+
+```powershell
+# Windows — Scoop direct manifest (SHA-256 verified)
+scoop install https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/scoop/wirepulse.json
+
+# Windows — checksum-verified PowerShell installer
+Invoke-WebRequest https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/install.ps1 -OutFile install.ps1
+pwsh -File install.ps1
+```
+
+A ready-to-use Homebrew formula is included in [packaging/homebrew/wirepulse.rb](packaging/homebrew/wirepulse.rb).
+
+### Build from Source
+
+Requires Rust `1.89+` (Rust 2024 edition) and a C compiler for bundled SQLite:
+
+```sh
+# Pure-source headless CLI (100% crates.io, zero binary dependencies, zero unsafe)
+cargo install --path . --locked --no-default-features
+
+# Full interactive TUI linked against verified prebuilt opentui-term-abi C staticlib
+# See guides/opentui-abi.md for checksum verification and per-target archives
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo install --path . --locked
+```
+
+---
+
+## Getting Started
+
+Start with offline previews that transfer zero data and write zero files:
+
+```sh
+wirepulse --doctor --offline
+wirepulse routes --offline
+wirepulse config show --offline
+wirepulse run --offline --dry-run --size 50 --route hil --ipv4
+wirepulse run --offline --dry-run --size 50 --loaded-latency
+wirepulse --offline --no-save
+```
+
+Run a live measurement only when you are ready to transfer your chosen data budget:
+
+```sh
+# Launch the interactive dashboard (press S for size, E for route, R to run, W to save)
+wirepulse
+
+# Run one CLI test and stream live NDJSON progress over IPv4
+wirepulse run --size 25 --ipv4 --ndjson --stream
+
+# Gate a CI or network health check against SLA thresholds (exit 1 on breach)
+wirepulse run --size 25 --json --min-down 100 --min-up 20 --max-ping 35
+
+# Filter saved history, export full diagnostics CSV, or print a redacted bug-report block
+wirepulse --offline history 20 --since 2026-12-01 --route hil --csv --csv-full
+wirepulse --offline support-summary
+```
+
+### Dashboard Keyboard Controls
+
+| Key | Action |
+| --- | --- |
+| `R` / `Esc` | Start a test or cancel an active transfer. |
+| `S` | Cycle payload presets (`25/10`, `50/20`, `100/25` MB) while idle. |
+| `E` | Open the route picker (`Enter` selects without running, `Esc` cancels). |
+| `L` | Toggle latency under load (direct Cloudflare only). |
+| `I` | Open run insights (`↑`/`↓` to scroll, `Esc` to close). |
+| `Enter` | Inspect full details of the selected or unsaved run (`PageUp`/`PageDown` to scroll). |
+| `↑`/`↓`, `j`/`k`, `g`/`G` | Browse saved history (`Home`/`End`, `PageUp`/`PageDown` supported). |
+| `T` | Toggle between speed trends and latency/jitter trends. |
+| `P` | Toggle privacy mode (hides network identifiers and route hints). |
+| `C` | Cycle through the eight WCAG AA color themes. |
+| `W` | Save the completed unsaved result (`Enter` confirms, `Esc` cancels). |
+| `D` / `X` | Delete one row (`--save`) or clear view/history after confirmation. |
+| `?` / `Q` / `Ctrl-C` | Toggle shortcuts overlay or quit. |
+
+### Rust SDK
+
+Embed `wirepulse-core` without pulling in terminal dependencies:
+
+```rust
+use std::time::Duration;
+use wirepulse_core::{Grant, IpFamily, Route, payload};
+
+fn preview_budget() -> Result<(), String> {
+    let (down, up) = payload(50).map_err(|err| err.to_string())?;
+    println!("Planned transfer: {down} MB down, {up} MB up");
+    let _grant = Grant::for_route(50, true, false, Duration::from_secs(60), Route::Hillsboro)?
+        .with_ip_family(IpFamily::V4);
+    Ok(())
+}
+```
+
+---
+
+## Modular Feature Matrix
+
+| Build command | Features | Binary deps | What it verifies |
+| --- | --- | --- | --- |
+| `cargo test --no-default-features` | None (headless CLI + SDK + engine) | None | Pure-source build from `crates.io` alone with `#![forbid(unsafe_code)]` |
+| `OPENTUI_TERM_ABI_DIR=... cargo test --workspace --all-features` | `tui` (default) | Prebuilt `opentui-term-abi` v1 staticlib | Full interactive OpenTUI dashboard, render/WCAG tests, input pump, and CLI |
+| `cargo test -p wirepulse-core --no-default-features` | None | None | Standalone SDK resolution |
+| `cargo test -p wirepulse-engine --no-default-features` | None | None | Loopback HTTP measurement engine |
+
+---
+
+## Developer Links
+
+[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+
+---
+
+## Verification
+
+All automated tests run strictly offline using temporary SQLite databases and loopback HTTP fixtures (zero live speed-test traffic):
+
+```sh
+# Headless pure-source verification (zero binary libraries required)
+cargo fmt --all -- --check
+cargo clippy --no-default-features --all-targets -- -D warnings
+cargo test --no-default-features
+
+# Full workspace verification (with verified opentui-term-abi archive)
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo clippy --workspace --all-targets --all-features -- -D warnings
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo doc --workspace --no-deps --all-features
+cargo deny --offline check
+```
+
+Verified on macOS `arm64`: **131 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard`, **31 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, and clean `cargo deny` across 188 locked `crates.io` crates.
+
+---
+
+## Legal Notices
+
+WirePulse derives from [BLIP](https://github.com/picogeeks/blip) 0.6.3 (MIT License, Soumitri Pattnaik, 2026). See [NOTICE](NOTICE) for modifications, [third-party-notices/blip-MIT.txt](third-party-notices/blip-MIT.txt) for upstream MIT terms, [third-party-notices/opentui-term-abi-LICENSE.txt](third-party-notices/opentui-term-abi-LICENSE.txt) for the optional prebuilt C-ABI static library notice, and [LICENSE](LICENSE) for Tempext Corporation's license terms governing WirePulse source code.

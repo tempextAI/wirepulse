@@ -1,0 +1,20 @@
+WirePulse
+Copyright (c) 2026 Tempext Corporation <no-reply@tempext.com>
+
+This project derives from BLIP Internet Speed Test Utility 0.6.3.
+Source: https://github.com/picogeeks/blip
+Base commit: 244e38623b465d694dd4608e7abb8699642303a5
+Original copyright holder: Soumitri Pattnaik (2026).
+The original MIT terms and notice appear in third-party-notices/blip-MIT.txt.
+
+Tempext replaced the terminal renderer with a versioned C-ABI terminal
+rendering library (opentui-term-abi), redesigned the dashboard and history
+views, added regional routes, loaded-latency probes, manual-save storage,
+CI/SLA assertions, redacted support summaries, streaming NDJSON output,
+IPv4/IPv6 socket selection, and a standalone Rust SDK.
+
+LICENSE governs Tempext's WirePulse source code, not upstream MIT material
+or the optional prebuilt opentui-term-abi binary library. See
+third-party-notices/opentui-term-abi-LICENSE.txt for binary redistribution
+terms. Building WirePulse with `--no-default-features` excludes the binary
+library completely.
