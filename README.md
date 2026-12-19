@@ -18,7 +18,7 @@ All captures below show the real `wirepulse` dashboard running offline against 1
 
 ### Visual Tour
 
-**Interactive Dashboard (`84 × 44`)** — Selected download (`349.28 Mbps`) is `8.4%` above the median of 11 prior matching runs. Paired download and upload braille plots scale independently.
+**Interactive Dashboard (`114 × 36`)** — Selected download (`349.28 Mbps`) is `8.4%` above the median of 11 prior matching runs. Paired download and upload braille plots scale independently alongside full `Route` and `Size` history columns.
 
 ![Main WirePulse dashboard with latency, download, and upload cards, paired braille speed trends, connection profile, and history table](assets/dashboard.png)
 
@@ -119,36 +119,38 @@ Every release ships standalone binaries (full interactive TUI included) alongsid
 ### Installers & Package Managers
 
 ```sh
-# macOS / Linux / FreeBSD — checksum-verified shell installer
-curl -fsSLO https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/install.sh
-sh install.sh
+# macOS / Linux — Homebrew tap
+brew install tempextAI/tap/wirepulse
 
-# Any platform — cargo-binstall directly from GitHub Releases
-cargo binstall --git https://github.com/TempextAI/wirepulse wirepulse
+# Any platform — prebuilt full-TUI binary via cargo-binstall
+cargo binstall wirepulse
+
+# macOS / Linux / FreeBSD — checksum-verified curl installer
+curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.0.0/packaging/install.sh
+sh install.sh
 ```
 
 ```powershell
-# Windows — Scoop direct manifest (SHA-256 verified)
-scoop install https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/scoop/wirepulse.json
+# Windows — Scoop bucket
+scoop bucket add tempext https://github.com/tempextAI/scoop-bucket
+scoop install tempext/wirepulse
 
 # Windows — checksum-verified PowerShell installer
-Invoke-WebRequest https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/tempextAI/wirepulse/v1.0.0/packaging/install.ps1 -OutFile install.ps1
 pwsh -File install.ps1
 ```
-
-A ready-to-use Homebrew formula is included in [packaging/homebrew/wirepulse.rb](packaging/homebrew/wirepulse.rb).
 
 ### Build from Source
 
 Requires Rust `1.89+` (Rust 2024 edition) and a C compiler for bundled SQLite:
 
 ```sh
-# Pure-source headless CLI (100% crates.io, zero binary dependencies, zero unsafe)
-cargo install --path . --locked --no-default-features
+# Pure-source headless CLI from crates.io (zero binary dependencies, zero unsafe)
+cargo install wirepulse --locked --no-default-features
 
 # Full interactive TUI linked against verified prebuilt opentui-term-abi C staticlib
 # See guides/opentui-abi.md for checksum verification and per-target archives
-OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo install --path . --locked
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.0.0-<target> cargo install wirepulse --locked
 ```
 
 ---

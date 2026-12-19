@@ -4,15 +4,20 @@ WirePulse ships standalone prebuilt executables for macOS, Linux, Windows, and F
 
 ## 1. Quick install (prebuilt binaries)
 
-### macOS — Checksum-verified shell installer
+### macOS / Linux — Homebrew tap
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/install.sh
-sh install.sh
+brew install tempextAI/tap/wirepulse
 wirepulse --doctor --offline
 ```
 
-A Homebrew formula is also bundled at [packaging/homebrew/wirepulse.rb](../packaging/homebrew/wirepulse.rb) for local or custom Homebrew taps.
+### macOS / Linux / FreeBSD — Checksum-verified `curl` installer
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.0.0/packaging/install.sh
+sh install.sh
+wirepulse --doctor --offline
+```
 
 ### macOS — Universal DMG or tarball
 
@@ -55,7 +60,8 @@ wirepulse --doctor --offline
 #### Scoop
 
 ```powershell
-scoop install https://raw.githubusercontent.com/TempextAI/wirepulse/v1.0.0/packaging/scoop/wirepulse.json
+scoop bucket add tempext https://github.com/tempextAI/scoop-bucket
+scoop install tempext/wirepulse
 wirepulse --doctor --offline
 ```
 
@@ -93,7 +99,7 @@ install -m 0755 wirepulse-v1.0.0-x86_64-unknown-freebsd/wirepulse /usr/local/bin
 ### `cargo-binstall`
 
 ```sh
-cargo binstall --git https://github.com/TempextAI/wirepulse wirepulse
+cargo binstall wirepulse
 ```
 
 ### Checksum-verifying installer scripts
@@ -109,7 +115,7 @@ Requires Rust `1.89+` (Rust 2024 edition) and a C compiler for bundled SQLite (`
 Builds completely from `crates.io` with `#![forbid(unsafe_code)]` across every crate:
 
 ```sh
-cargo install --path . --locked --no-default-features
+cargo install wirepulse --locked --no-default-features
 wirepulse --doctor --offline
 wirepulse run --offline --dry-run
 ```
@@ -119,7 +125,7 @@ wirepulse run --offline --dry-run
 Download and verify the prebuilt `opentui-term-abi` C static library for your platform (see [guides/opentui-abi.md](opentui-abi.md)), then build:
 
 ```sh
-OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo install --path . --locked
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.0.0-<target> cargo install wirepulse --locked
 wirepulse --offline --no-save
 ```
 
