@@ -3,11 +3,16 @@
 //! the caller owns the overall deadline.
 
 mod loaded;
+mod probe;
 mod profile;
 mod route;
 mod transfer;
 
 pub use loaded::MAX_LOADED_PROBES_PER_DIRECTION;
+pub use probe::{
+    DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, ProbeErrorClass, ProbeOutcome,
+    ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, StatusClass, run_probes, validate_ip,
+};
 pub use route::Route;
 
 use reqwest::{Client, RequestBuilder, StatusCode, header};

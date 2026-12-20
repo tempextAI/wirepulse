@@ -1,9 +1,8 @@
 use crate::{Result, history::History, sla::Thresholds};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::PathBuf, time::Duration};
-use wirepulse_core::IpFamily;
-use wirepulse_core::THEMES;
+use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
+use wirepulse_core::{DEFAULT_PROBE_SAMPLES, IpFamily, ProbePreset, THEMES};
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
 pub enum Format {
@@ -180,10 +179,45 @@ pub enum HistoryAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum ProbePresetArg {
+    Ai,
+    Dev,
+}
+
+impl From<ProbePresetArg> for ProbePreset {
+    fn from(value: ProbePresetArg) -> Self {
+        match value {
+            ProbePresetArg::Ai => Self::Ai,
+            ProbePresetArg::Dev => Self::Dev,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Action {
     /// Run a speed test. Also available as --cli.
     Run,
+    /// Measure edge transport latency (DNS/cold/warm HTTP HEAD) to API or developer endpoints.
+    Probe {
+        /// Target hostnames or HTTPS URLs.
+        targets: Vec<String>,
+        /// Built-in transparent target group (`ai` or `dev`). Preview offline with --dry-run.
+        #[arg(long, value_enum)]
+        preset: Option<ProbePresetArg>,
+        /// Named target list defined under `probe_sets` in config.json.
+        #[arg(long, value_name = "NAME")]
+        set: Option<String>,
+        /// Number of HTTP HEAD samples per target (1–10).
+        #[arg(long, default_value_t = DEFAULT_PROBE_SAMPLES, value_parser = clap::value_parser!(u8).range(1..=10))]
+        count: u8,
+        /// Permit loopback and private network targets (link-local metadata stays blocked).
+        #[arg(long)]
+        allow_local: bool,
+        /// Permit plaintext http:// targets (HTTPS is required by default).
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
     /// List test routes using the local time zone. Never contacts a provider.
     Routes,
     /// List or maintain saved tests, most recent first.
@@ -219,6 +253,8 @@ struct Config {
     theme: Option<String>,
     unicode: Option<bool>,
     color: Option<bool>,
+    #[serde(default)]
+    probe_sets: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -301,6 +337,7 @@ pub struct Settings {
     #[cfg(feature = "tui")]
     pub offline: bool,
     pub latency: bool,
+    pub probe_sets: BTreeMap<String, Vec<String>>,
     pub sources: Sources,
     configured_size: bool,
     configured_theme: bool,
@@ -479,6 +516,7 @@ impl Settings {
             #[cfg(feature = "tui")]
             offline: args.offline,
             latency: false,
+            probe_sets: cfg.probe_sets,
             sources: Sources {
                 config_path,
                 config_loaded,

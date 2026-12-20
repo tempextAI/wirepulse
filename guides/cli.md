@@ -16,6 +16,7 @@ Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with n
 | `--config PATH` | Load a specific JSON configuration file (overrides `WIREPULSE_CONFIG`; fails if missing). |
 | `support-summary [--json]` | Print a redacted offline diagnostic block omitting IPs, ISP, location, edge, interface, VPN, exact timestamps, and file paths. |
 | `--cli`, `run` | Run one test. Use `--timeout-ms` (`1`–`120000` ms) and optional `--ndjson --stream` for live progress events. |
+| `probe [TARGETS...]` | Measure credential-free edge transport latency (DNS, cold `HEAD`, warm RTT, jitter) via `--preset ai\|dev`, `--set NAME`, or custom URLs. See [Endpoint Probes](probes.md). |
 | `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, `--max-loaded-delta` | Assert CI/SLA thresholds on one-shot runs or the latest matching history row. Exits `1` on breach. |
 | `--simple`, `--json`, `--ndjson`, `--csv` | Select one-shot output format, or export saved history when paired with `history` / `--history`. |
 | `--format pretty` | Human-readable one-shot report. Use `--format tui` to require dashboard mode. |
@@ -43,7 +44,7 @@ JSON output uses a `wirepulse.cli/v1` envelope containing `schema`, `tool`, `ver
 
 Settings resolve in strict order: **CLI flags → environment variables → `config.json` → SQLite preferences → built-in defaults**. Inspect active values and provenance with `wirepulse config show --offline`.
 
-- `--config PATH` or `WIREPULSE_CONFIG` selects the JSON file (default `~/.wirepulse/config.json`). Unknown JSON keys fail with the file path.
+- `--config PATH` or `WIREPULSE_CONFIG` selects the JSON file (default `~/.wirepulse/config.json`). Unknown JSON keys fail with the file path. Optional `"probe_sets"` maps named target lists for `wirepulse probe --set <NAME>`.
 - `--theme` and `WIREPULSE_THEME` select one of eight WCAG AA themes: `default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`.
 - `NO_COLOR`, `CLICOLOR_FORCE`, and `TERM=dumb` follow standard terminal conventions; `--color` and `--no-color` override them.
 

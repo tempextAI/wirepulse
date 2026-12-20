@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub use wirepulse_engine::{
-    Diagnostics, IpFamily, LoadedLatency, MAX_LOADED_PROBES_PER_DIRECTION, Measurement, Profile,
-    Progress, Route, payload, probe,
+    DEFAULT_PROBE_SAMPLES, Diagnostics, IpFamily, LoadedLatency, MAX_LOADED_PROBES_PER_DIRECTION,
+    MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, Measurement, ProbeErrorClass, ProbeOutcome, ProbePolicy,
+    ProbePreset, ProbeReport, ProbeTarget, Profile, Progress, Route, StatusClass, payload, probe,
+    validate_ip,
 };
 
 pub const NAME: &str = "WirePulse";
@@ -139,6 +141,65 @@ impl Grant {
     }
 }
 
+/// Single-use authorization for bounded, credential-free edge transport probes.
+pub struct ProbeGrant {
+    targets: Vec<ProbeTarget>,
+    samples: u8,
+    ip_family: IpFamily,
+    policy: ProbePolicy,
+    deadline: Instant,
+}
+
+impl ProbeGrant {
+    pub fn new(
+        targets: Vec<ProbeTarget>,
+        samples: u8,
+        ip_family: IpFamily,
+        policy: ProbePolicy,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        if targets.is_empty() {
+            return Err("Provide at least one probe target".into());
+        }
+        if targets.len() > MAX_PROBE_TARGETS {
+            return Err(format!(
+                "At most {MAX_PROBE_TARGETS} probe targets are permitted per invocation"
+            ));
+        }
+        if samples == 0 || samples > MAX_PROBE_SAMPLES {
+            return Err(format!(
+                "Probe sample count must be between 1 and {MAX_PROBE_SAMPLES}"
+            ));
+        }
+        if duration.is_zero() || duration > Duration::from_secs(60) {
+            return Err("Probe grant outside the 1–60000 ms window".into());
+        }
+        Ok(Self {
+            targets,
+            samples,
+            ip_family,
+            policy,
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn targets(&self) -> &[ProbeTarget] {
+        &self.targets
+    }
+
+    pub async fn run(self) -> Result<ProbeReport, String> {
+        if self.deadline <= Instant::now() {
+            return Err("Probe grant expired".into());
+        }
+        tokio::time::timeout_at(
+            self.deadline.into(),
+            wirepulse_engine::run_probes(&self.targets, self.samples, self.ip_family, self.policy),
+        )
+        .await
+        .map_err(|_| "Probe deadline expired".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +325,57 @@ mod tests {
         let (tx, rx) = watch::channel(Progress::default());
         assert!(matches!(grant.run(tx).await, Err(message) if message == "Grant expired"));
         assert_eq!(rx.borrow().progress, 0.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_grant_enforces_bounds_and_expiry_before_io() -> Result<(), String> {
+        let policy = ProbePolicy::default();
+        let target = ProbeTarget::parse("https://api.anthropic.com/", Some("Anthropic"), policy)?;
+        let ttl = Duration::from_secs(5);
+
+        assert!(ProbeGrant::new(vec![], 3, IpFamily::Auto, policy, ttl).is_err());
+        let too_many = vec![target.clone(); MAX_PROBE_TARGETS + 1];
+        assert!(ProbeGrant::new(too_many, 3, IpFamily::Auto, policy, ttl).is_err());
+        assert!(ProbeGrant::new(vec![target.clone()], 0, IpFamily::Auto, policy, ttl).is_err());
+        assert!(
+            ProbeGrant::new(
+                vec![target.clone()],
+                MAX_PROBE_SAMPLES + 1,
+                IpFamily::Auto,
+                policy,
+                ttl,
+            )
+            .is_err()
+        );
+        assert!(
+            ProbeGrant::new(
+                vec![target.clone()],
+                3,
+                IpFamily::Auto,
+                policy,
+                Duration::ZERO,
+            )
+            .is_err()
+        );
+        assert!(
+            ProbeGrant::new(
+                vec![target.clone()],
+                3,
+                IpFamily::Auto,
+                policy,
+                Duration::from_secs(61),
+            )
+            .is_err()
+        );
+
+        let mut grant = ProbeGrant::new(vec![target], 3, IpFamily::Auto, policy, ttl)?;
+        assert_eq!(grant.targets().len(), 1);
+        grant.deadline = Instant::now();
+        assert!(matches!(
+            grant.run().await,
+            Err(message) if message == "Probe grant expired"
+        ));
         Ok(())
     }
 }

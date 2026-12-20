@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod history;
 mod options;
+mod probe;
 mod quality;
 mod report;
 mod routes;
@@ -193,8 +194,19 @@ fn check_measurement(args: &Options) -> Result<()> {
     if args.csv_full && format != Some(Format::Csv) {
         return Err("--csv-full requires --csv".into());
     }
-    if args.sla.any() && (!is_one_shot && !is_history || is_prune) {
-        return Err("Threshold assertions apply only to one-shot runs and history".into());
+    let is_probe = matches!(args.command, Some(Action::Probe { .. }));
+    if args.sla.any() && (!is_one_shot && !is_history && !is_probe || is_prune) {
+        return Err("Threshold assertions apply only to one-shot runs, probes and history".into());
+    }
+    if is_probe
+        && (args.sla.min_down.is_some()
+            || args.sla.min_up.is_some()
+            || args.sla.max_loaded_delta.is_some())
+    {
+        return Err(
+            "--min-down, --min-up and --max-loaded-delta apply only to speed tests and history"
+                .into(),
+        );
     }
     if args.loaded_latency
         && (args.fallback
@@ -428,6 +440,26 @@ async fn local(args: &Options) -> Result<ExitCode> {
         let settings = Settings::load_without_prefs(args)?;
         support::print(&settings, format.unwrap_or_default())?;
         return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(Action::Probe {
+        targets,
+        preset,
+        set,
+        count,
+        allow_local,
+        allow_insecure_http,
+    }) = args.command.as_ref()
+    {
+        let settings = Settings::load_without_prefs(args)?;
+        let probe_args = probe::ProbeArgs {
+            targets,
+            preset: *preset,
+            set: set.as_deref(),
+            count: *count,
+            allow_local: *allow_local,
+            allow_insecure_http: *allow_insecure_http,
+        };
+        return probe::run(args, &settings, &probe_args).await;
     }
     let settings = Settings::load(args)?;
     if matches!(

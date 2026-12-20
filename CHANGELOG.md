@@ -3,6 +3,14 @@
 All user-visible changes to WirePulse are documented in this file.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Credential-free edge transport probes (`wirepulse probe`):** Stateless HTTP `HEAD` probe splitting DNS lookup (`dns_ms`), cold handshake (`cold_ms`), warm keep-alive median (`warm_median_ms`), warm jitter (`jitter_ms`), and HTTP status class (`401`/`403`/`404`/`405`/`3xx` decoupled from `transport_ok`), with transparent offline-previewable presets (`--preset ai|dev`), user-defined `config.json` `probe_sets` (`--set <NAME>`), custom targets, `--max-ping`/`--max-jitter` SLA assertions, `--csv`/`--simple`/`--json`/`--ndjson`/`--privacy`, and single-use `wirepulse_core::ProbeGrant`.
+- **Single-resolve SSRF hardening:** WHATWG URL canonicalization via `reqwest::Url::parse`, full-answer DNS validation prior to IP-family filtering, fail-closed `PinnedResolver`, explicit `--allow-local` and `--allow-insecure-http` gates, unconditional blocking of link-local/cloud metadata ranges, and IPv4-policy unwrapping across embedded-IPv4 IPv6 prefixes (`::ffff:0:0/96`, SIIT, IPv4-compatible, NAT64, 6to4).
+- **Documentation:** Added [guides/probes.md](guides/probes.md) covering transport-only scope boundaries, `probe_sets` configuration, SSRF controls, CI/SLA usage, and `ProbeGrant` SDK examples.
+
 ## [1.0.0] - 2026-12-19
 
 Initial public release of WirePulse.

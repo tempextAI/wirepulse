@@ -1,6 +1,6 @@
 ![WirePulse](assets/banner.svg)
 
-`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `131 workspace tests` · `0 copyleft-only dependencies` · `6.93 MB macOS arm64 binary`
+`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `138 workspace tests` · `0 copyleft-only dependencies` · `6.93 MB macOS arm64 binary`
 
 WirePulse measures latency, jitter, download speed, upload speed, and latency under load from your terminal. Opening the dashboard never transfers test data or creates files. You choose the route, IP family, and payload budget before every run, keep results in local SQLite only when you approve, and enforce network budgets in scripts with structured JSON, NDJSON streams, and CI/SLA exit codes.
 
@@ -180,6 +180,9 @@ wirepulse run --size 25 --ipv4 --ndjson --stream
 # Gate a CI or network health check against SLA thresholds (exit 1 on breach)
 wirepulse run --size 25 --json --min-down 100 --min-up 20 --max-ping 35
 
+# Probe API or registry edge transport latency (DNS/cold/warm HEAD, zero API keys)
+wirepulse probe --preset dev --count 5 --max-ping 150
+
 # Filter saved history, export full diagnostics CSV, or print a redacted bug-report block
 wirepulse --offline history 20 --since 2026-12-01 --route hil --csv --csv-full
 wirepulse --offline support-summary
@@ -235,7 +238,7 @@ fn preview_budget() -> Result<(), String> {
 
 ## Developer Links
 
-[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [CI & SLA Guide](guides/ci-sla.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [Endpoint Probes](guides/probes.md) · [CI & SLA Guide](guides/ci-sla.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ---
 
@@ -256,7 +259,7 @@ RUSTDOCFLAGS="-D warnings" OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo 
 cargo deny --offline check
 ```
 
-Verified on macOS `arm64`: **131 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard`, **31 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, and clean `cargo deny` across 188 locked `crates.io` crates.
+Verified on macOS `arm64`: **138 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard`, **33 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, and clean `cargo deny` across 188 locked `crates.io` crates.
 
 ---
 
