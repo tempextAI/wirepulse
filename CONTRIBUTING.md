@@ -1,6 +1,13 @@
 # Contributing to WirePulse
 
-Keep changes focused on one observable outcome. State the expected behavior, the current behavior, and the smallest test that proves the change. Report security issues privately using [SECURITY.md](SECURITY.md).
+Keep changes focused on one observable outcome. State the expected behavior, the current behavior, and the smallest offline test that proves the change. Report security issues privately using [SECURITY.md](SECURITY.md).
+
+## Before Opening a Pull Request
+
+- **Open an issue first for non-trivial changes.** Any PR that adds features, alters CLI flags or JSON schemas, adds dependencies, or touches more than a handful of lines must link to a confirmed issue. Small, verifiable bug fixes with a regression test may open a PR directly.
+- **No drive-by churn.** Unsolicited PRs that only reword documentation, reformat code, churn comments, rename internal symbols, add GitHub Actions workflows, or bump dependencies without a linked issue will be closed promptly to keep review capacity focused on real defects.
+- **AI-assisted contributions must be disclosed and human-verified.** If you used an LLM or coding agent, disclose it in the PR description, explain what you personally ran and verified, and be prepared to explain every line of the diff. Unreviewed AI-generated PRs, fabricated test logs, or broad speculative refactors will be closed without extended review.
+- **Prompt disposition.** Maintainers triage new issues and PRs promptly. Issues missing reproducible steps or `wirepulse support-summary --offline` output are marked `needs-repro` and closed after 7 days without a reply.
 
 ## Engineering Standards
 
@@ -27,7 +34,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p wirepulse-core -p wirepulse-engine --no-
 Full interactive dashboard verification (after unpacking the verified `opentui-term-abi` archive for your target triple):
 
 ```sh
-export OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi
+export OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.0.0-<target>
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features

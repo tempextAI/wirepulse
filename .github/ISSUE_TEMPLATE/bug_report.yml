@@ -29,8 +29,10 @@ body:
     id: support
     attributes:
       label: Redacted support summary
-      description: Output of `wirepulse support-summary --offline` (optional).
+      description: Paste output of `wirepulse support-summary --offline` (or note why the binary did not start).
       render: text
+    validations:
+      required: true
   - type: input
     id: env
     attributes:
