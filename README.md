@@ -235,7 +235,7 @@ fn preview_budget() -> Result<(), String> {
 
 ## Developer Links
 
-[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [CI & SLA Guide](guides/ci-sla.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ---
 
