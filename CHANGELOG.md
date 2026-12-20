@@ -5,7 +5,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [1.0.0] - 2026-12-19
 
-Initial flagship release of WirePulse.
+Initial public release of WirePulse.
 
 ### Added
 

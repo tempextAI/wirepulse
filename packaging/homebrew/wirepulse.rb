@@ -1,7 +1,7 @@
 # Homebrew formula for TempextAI/homebrew-tap (Formula/wirepulse.rb).
 # Refresh SHA-256 values from the published SHA256SUMS.txt on every tagged release.
 class Wirepulse < Formula
-  desc "Terminal internet speed and connection quality instrument"
+  desc "Terminal internet speed and connection quality tool"
   homepage "https://github.com/TempextAI/wirepulse"
   license "Apache-2.0"
   version "1.0.0"

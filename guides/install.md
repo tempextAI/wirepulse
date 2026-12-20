@@ -40,7 +40,7 @@ For the `.dmg`, open the disk image and copy `wirepulse` into `/usr/local/bin` (
 
 ### Linux (`x86_64` and `aarch64`, static `musl` or `gnu`)
 
-Choose `musl` for a zero-dependency static binary that runs on any Linux distribution or minimal container, or `gnu` for standard glibc systems.
+Choose `musl` for a static binary without glibc version requirements (useful on Alpine or minimal containers), or `gnu` for standard glibc systems (`glibc 2.28+`).
 
 ```sh
 # Example: static x86_64 Linux binary

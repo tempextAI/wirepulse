@@ -1,6 +1,6 @@
 {
     "version": "1.0.0",
-    "description": "Terminal internet speed and connection quality instrument",
+    "description": "Terminal internet speed and connection quality tool",
     "homepage": "https://github.com/TempextAI/wirepulse",
     "license": "Apache-2.0",
     "architecture": {

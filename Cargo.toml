@@ -45,7 +45,7 @@ tempfile = "3"
 
 [package]
 name = "wirepulse"
-description = "WirePulse — deterministic terminal speed tests, loaded latency, and local SQLite history"
+description = "WirePulse — terminal speed tests with explicit payload budgets, loaded latency, and local SQLite history"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
