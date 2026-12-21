@@ -6,8 +6,10 @@ use crate::{
     sla::{Assertions, Thresholds},
 };
 use serde_json::{Value, json};
-use wirepulse_core::Route;
-use wirepulse_core::THEMES;
+use wirepulse_core::{
+    HttpStepEvent, ProxyMode, Route, THEMES, now_utc_rfc3339_ms, proxy_env_present,
+    redacted_proxy_url,
+};
 
 pub fn json_line(value: &Value) -> Result<()> {
     let code = u8::from(
@@ -166,6 +168,20 @@ fn header(out: &mut impl std::io::Write, format: Format, csv_full: bool) -> Resu
     Ok(())
 }
 
+fn proxy_summary(settings: &Settings) -> String {
+    match &settings.transport.proxy {
+        ProxyMode::None => "none".into(),
+        ProxyMode::Environment => "env".into(),
+        ProxyMode::Explicit(raw) => {
+            if settings.private {
+                "explicit (redacted)".into()
+            } else {
+                redacted_proxy_url(raw).unwrap_or_else(|| "explicit".into())
+            }
+        }
+    }
+}
+
 pub fn preview(settings: &Settings) -> Result<()> {
     let route = settings.route;
     let (down, up) = route.payload(settings.size)?;
@@ -189,11 +205,16 @@ pub fn preview(settings: &Settings) -> Result<()> {
         "payload_mb":down + up, "possible_retry":retry, "echo_possible":false,
         "loaded_latency":settings.loaded_latency, "max_extra_probes_per_direction":probes,
         "ip_family":settings.ip_family.as_str(),
+        "proxied":settings.transport.is_proxied(),
+        "proxy":proxy_summary(settings),
+        "proxy_env_present":proxy_env_present(),
+        "ca_certs_count":settings.transport.ca_certs.len(),
+        "use_env_ca":settings.transport.use_env_ca,
         "traffic_note":"Payload excludes headers, metadata, probes, retry and reply traffic"}),
     )
 }
 
-pub fn stream_progress(p: &wirepulse_core::Progress) -> Result<()> {
+pub fn stream_progress(p: &wirepulse_core::Progress, run_id: &str, elapsed_ms: f64) -> Result<()> {
     let progress = if p.progress.is_finite() {
         p.progress.clamp(0.0, 1.0)
     } else {
@@ -201,6 +222,9 @@ pub fn stream_progress(p: &wirepulse_core::Progress) -> Result<()> {
     };
     write_record(&json!({
         "event": "progress",
+        "run_id": run_id,
+        "ts_utc": now_utc_rfc3339_ms(),
+        "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
         "phase": p.phase,
         "status": p.status,
         "progress": progress,
@@ -210,11 +234,20 @@ pub fn stream_progress(p: &wirepulse_core::Progress) -> Result<()> {
     }))
 }
 
-pub fn stream_cancelled(code: u8) -> Result<()> {
+pub fn stream_http_step(ev: &HttpStepEvent) -> Result<()> {
+    let val = serde_json::to_value(ev)?;
+    write_record(&val)
+}
+
+pub fn stream_cancelled(code: u8, run_id: &str, elapsed_ms: f64) -> Result<()> {
     write_record(&json!({
         "event": "cancelled",
+        "run_id": run_id,
+        "ts_utc": now_utc_rfc3339_ms(),
+        "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
         "ok": false,
         "exit_code": code,
+        "error_class": "cancelled",
     }))
 }
 
@@ -233,6 +266,9 @@ pub fn config_show(settings: &Settings, format: Format) -> Result<()> {
             "size": entry(json!(settings.size), s.size),
             "route": entry(json!(settings.route.id()), s.route),
             "ip_family": entry(json!(settings.ip_family.as_str()), s.ip_family),
+            "proxy": entry(json!(proxy_summary(settings)), s.proxy),
+            "ca_certs_count": entry(json!(settings.transport.ca_certs.len()), s.ca_certs),
+            "use_env_ca": entry(json!(settings.transport.use_env_ca), s.ca_certs),
             "timeout_ms": entry(json!(settings.timeout.as_millis()), s.timeout),
             "theme": entry(json!(theme_name), s.theme),
             "privacy": entry(json!(settings.private), s.privacy),
@@ -268,6 +304,16 @@ pub fn config_show(settings: &Settings, format: Format) -> Result<()> {
             "ip_family",
             settings.ip_family.as_str().to_owned(),
             s.ip_family,
+        ),
+        ("proxy", proxy_summary(settings), s.proxy),
+        (
+            "ca_certs",
+            format!(
+                "{} file(s), env={}",
+                settings.transport.ca_certs.len(),
+                settings.transport.use_env_ca
+            ),
+            s.ca_certs,
         ),
         (
             "timeout_ms",
@@ -313,6 +359,7 @@ pub fn result(
     format: Format,
     sla: &Thresholds,
     stream: bool,
+    run_id: Option<&str>,
 ) -> Result<bool> {
     let assertions: Option<Assertions> = sla.any().then(|| sla.evaluate(Some(row)));
     let passed = assertions.as_ref().is_none_or(|a| a.passed);
@@ -328,7 +375,9 @@ pub fn result(
         }
         return Ok(passed);
     }
-    let prior = if settings.private {
+    let diag = row.data.diagnostics.as_ref();
+    let proxied = diag.is_some_and(|d| d.proxied);
+    let prior = if settings.private || proxied {
         Vec::new()
     } else {
         // An unreadable older record must not turn a completed transfer into a
@@ -349,7 +398,19 @@ pub fn result(
         if let Some(map) = data.as_object_mut() {
             if stream {
                 map.insert("event".into(), json!("result"));
+                map.insert("ts_utc".into(), json!(now_utc_rfc3339_ms()));
+                if let Some(id) = run_id {
+                    map.insert("run_id".into(), json!(id));
+                }
             }
+            if let Some(started) = diag.and_then(|d| d.started_at_utc.as_ref()) {
+                map.insert("started_at_utc".into(), json!(started));
+            }
+            if let Some(finished) = diag.and_then(|d| d.finished_at_utc.as_ref()) {
+                map.insert("finished_at_utc".into(), json!(finished));
+            }
+            map.insert("proxied".into(), json!(proxied));
+            map.insert("proxy_env_present".into(), json!(proxy_env_present()));
             map.insert("insights".into(), serde_json::to_value(&insights)?);
             if let Some(check) = &assertions {
                 map.insert("assertions".into(), serde_json::to_value(check)?);
@@ -373,6 +434,9 @@ pub fn result(
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     plain(&mut out, row, format, false, settings.private)?;
+    if proxied {
+        writeln!(out, "Proxied: yes (excluded from direct baseline)")?;
+    }
     print_lines(&mut out, insights.lines(&row.data), settings.ascii)?;
     if let Some(check) = &assertions {
         writeln!(out, "Assertions: {}", check.summary_line())?;
@@ -556,6 +620,7 @@ mod tests {
             Format::Pretty,
             &Thresholds::default(),
             false,
+            None,
         )?;
         row.id = db.save(&row)?;
         result(
@@ -564,20 +629,46 @@ mod tests {
             Format::Pretty,
             &Thresholds::default(),
             false,
+            None,
         )?;
         let failing = Thresholds {
             min_down: Some(10.0),
             ..Default::default()
         };
-        assert!(!result(&row, &settings, Format::Simple, &failing, false)?);
+        assert!(!result(
+            &row,
+            &settings,
+            Format::Simple,
+            &failing,
+            false,
+            None
+        )?);
         let mut buf = Vec::new();
         header(&mut buf, Format::Csv, true)?;
         row.data.profile.server = "speed.cloudflare.com".into();
         plain(&mut buf, &row, Format::Csv, true, false)?;
         let csv_full = String::from_utf8(buf).map_err(|e| e.to_string())?;
         assert!(csv_full.contains("loaded_down_ms") && csv_full.contains("cloudflare"));
-        stream_progress(&wirepulse_core::Progress::default())?;
-        stream_cancelled(130)?;
+        stream_progress(
+            &wirepulse_core::Progress::default(),
+            "0123456789abcdef",
+            12.3,
+        )?;
+        stream_http_step(&wirepulse_core::HttpStepEvent {
+            event: "http_step".into(),
+            run_id: "0123456789abcdef".into(),
+            ts_utc: "2026-12-20T23:00:00.000Z".into(),
+            elapsed_ms: 1.5,
+            phase: "ping".into(),
+            method: "GET".into(),
+            host: "redacted".into(),
+            http_status: Some(200),
+            bytes: 0,
+            duration_ms: 1.5,
+            proxied: false,
+            error_class: None,
+        })?;
+        stream_cancelled(130, "0123456789abcdef", 15.0)?;
         config_show(&settings, Format::Pretty)?;
         assert_eq!(history::read(&settings.path, 1, false)?.0, 2);
         Ok(())

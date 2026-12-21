@@ -2,18 +2,33 @@
 //! uses a concurrent connection. Dropping the future cancels the run;
 //! the caller owns the overall deadline.
 
+mod env_diag;
+mod events;
 mod loaded;
 mod probe;
 mod profile;
 mod route;
 mod transfer;
+mod transport;
 
+pub use env_diag::{
+    AgentEnvReport, CaBundleCheck, CaBundleStatus, DualStackReport, EnvIssue, IssueSeverity,
+    LoopbackPortCheck, MAX_LOOPBACK_PORTS, ProxyCaseConflict, analyze_interfaces,
+    check_loopback_ports, inspect_agent_env, inspect_agent_env_from, inspect_dual_stack,
+    proxy_env_present, proxy_env_present_in,
+};
+pub use events::{ErrorClass, EventSink, HttpStepEvent, new_run_id, now_utc_rfc3339_ms};
 pub use loaded::MAX_LOADED_PROBES_PER_DIRECTION;
 pub use probe::{
-    DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, ProbeErrorClass, ProbeOutcome,
-    ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, StatusClass, run_probes, validate_ip,
+    DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, ProbeErrorClass, ProbeOptions,
+    ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, StatusClass, run_probes,
+    run_probes_with_options, validate_ip,
 };
 pub use route::Route;
+pub use transport::{
+    MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, ProxyMode, TransportConfig, ValidatedTransport,
+    redacted_proxy_url, validate_proxy_url,
+};
 
 use reqwest::{Client, RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -76,6 +91,12 @@ pub struct Diagnostics {
     pub prior_download_bytes: u64,
     pub prior_upload_bytes: u64,
     pub loaded: Option<LoadedLatency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_utc: Option<String>,
+    #[serde(default)]
+    pub proxied: bool,
 }
 
 /// Completed HTTP samples, excluding warmup. Fewer than three samples in
@@ -137,11 +158,31 @@ pub enum Error {
     Http(u16),
     Timeout,
     Connect,
+    Tls,
+    Proxy,
+    InvalidProxy(String),
+    InvalidCaCert(String),
     Transport,
     ReplyInterrupted,
     OversizedResponse,
     InvalidDownload,
     IncompleteUpload,
+}
+
+impl Error {
+    pub const fn class(&self) -> ErrorClass {
+        match self {
+            Self::InvalidSize => ErrorClass::InvalidSize,
+            Self::Http(_) => ErrorClass::HttpStatus,
+            Self::Timeout => ErrorClass::Timeout,
+            Self::Connect => ErrorClass::Connect,
+            Self::Tls | Self::InvalidCaCert(_) => ErrorClass::Tls,
+            Self::Proxy | Self::InvalidProxy(_) => ErrorClass::Proxy,
+            Self::Transport | Self::ReplyInterrupted => ErrorClass::Transport,
+            Self::OversizedResponse => ErrorClass::OversizedResponse,
+            Self::InvalidDownload | Self::IncompleteUpload => ErrorClass::IncompleteTransfer,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -151,6 +192,9 @@ impl fmt::Display for Error {
             Self::Http(code) => write!(f, "Speed test server returned HTTP {code}"),
             Self::Timeout => f.write_str("Speed test request timed out"),
             Self::Connect => f.write_str("Cannot connect to the speed test server"),
+            Self::Tls => f.write_str("TLS handshake failed with the speed test server"),
+            Self::Proxy => f.write_str("Cannot connect through the configured HTTP proxy"),
+            Self::InvalidProxy(msg) | Self::InvalidCaCert(msg) => f.write_str(msg),
             Self::Transport => f.write_str("Speed test request interrupted"),
             Self::ReplyInterrupted => f.write_str("Speed test reply interrupted"),
             Self::OversizedResponse => f.write_str("Speed test response exceeded its size limit"),
@@ -162,16 +206,63 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Classify a `reqwest::Error` by inspecting its `.source()` chain rather than
+/// top-level `Display` text (which embeds the target URL and omits `.source()`).
+pub(crate) fn classify_reqwest_error(error: &reqwest::Error, proxied: bool) -> Error {
+    if error.is_timeout() {
+        return Error::Timeout;
+    }
+    let mut source = std::error::Error::source(error);
+    let mut depth = 0_u8;
+    while let Some(err) = source {
+        if err.downcast_ref::<rustls::Error>().is_some() {
+            return Error::Tls;
+        }
+        let msg = err.to_string().to_ascii_lowercase();
+        if msg.contains("tls")
+            || msg.contains("certificate")
+            || msg.contains("handshake")
+            || msg.contains("ssl")
+            || msg.contains("unknown issuer")
+            || msg.contains("invalid peer")
+            || msg.contains("webpki")
+            || msg.contains("badcertificate")
+        {
+            return Error::Tls;
+        }
+        if msg.contains("proxy") || msg.contains("tunnel") || msg.contains("407") {
+            return Error::Proxy;
+        }
+        depth = depth.saturating_add(1);
+        if depth >= 16 {
+            break;
+        }
+        source = err.source();
+    }
+    if error.is_connect() {
+        if proxied {
+            Error::Proxy
+        } else {
+            Error::Connect
+        }
+    } else {
+        Error::Transport
+    }
+}
+
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
-        if error.is_timeout() {
-            Self::Timeout
-        } else if error.is_connect() {
-            Self::Connect
-        } else {
-            Self::Transport
-        }
+        classify_reqwest_error(&error, false)
     }
+}
+
+/// Optional per-run transport and correlation settings.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    pub ip_family: IpFamily,
+    pub transport: TransportConfig,
+    pub events: Option<EventSink>,
+    pub run_id: Option<String>,
 }
 
 /// Planned download and upload sizes in decimal MB. The optional alternate
@@ -187,7 +278,13 @@ pub fn payload(size_mb: u32) -> Result<(u32, u32), Error> {
 
 /// Check Cloudflare connectivity with one zero-byte GET, without profiling.
 pub async fn probe() -> Result<(), Error> {
-    probe_at(Route::Cloudflare.download_origin()).await
+    probe_with_transport(&TransportConfig::default()).await
+}
+
+/// Check Cloudflare connectivity using an explicit transport configuration.
+pub async fn probe_with_transport(transport: &TransportConfig) -> Result<(), Error> {
+    let validated = transport.validate()?;
+    probe_at_with_transport(Route::Cloudflare.download_origin(), &validated).await
 }
 
 /// Measure median HTTP latency, mean absolute successive RTT variation and
@@ -223,11 +320,31 @@ pub async fn measure_with_loaded_latency_and_ip_family(
     ip_family: IpFamily,
     progress: watch::Sender<Progress>,
 ) -> Result<Measurement, Error> {
-    run_at_with_family(
+    measure_with_loaded_latency_and_options(
+        size_mb,
+        privacy,
+        RunOptions {
+            ip_family,
+            ..RunOptions::default()
+        },
+        progress,
+    )
+    .await
+}
+
+/// Opt in to concurrent HTTP timings on direct Cloudflare transfers with
+/// explicit transport and correlation options.
+pub async fn measure_with_loaded_latency_and_options(
+    size_mb: u32,
+    privacy: bool,
+    options: RunOptions,
+    progress: watch::Sender<Progress>,
+) -> Result<Measurement, Error> {
+    run_at_with_options(
         size_mb,
         privacy,
         Mode::Loaded,
-        ip_family,
+        options,
         progress,
         Endpoints::for_route(Route::Cloudflare),
     )
@@ -257,16 +374,38 @@ impl Route {
         ip_family: IpFamily,
         progress: watch::Sender<Progress>,
     ) -> Result<Measurement, Error> {
+        self.measure_with_options(
+            size_mb,
+            privacy,
+            fallback,
+            RunOptions {
+                ip_family,
+                ..RunOptions::default()
+            },
+            progress,
+        )
+        .await
+    }
+
+    /// Measure on the selected route with explicit transport and correlation options.
+    pub async fn measure_with_options(
+        self,
+        size_mb: u32,
+        privacy: bool,
+        fallback: bool,
+        options: RunOptions,
+        progress: watch::Sender<Progress>,
+    ) -> Result<Measurement, Error> {
         let mode = if fallback {
             Mode::Fallback
         } else {
             Mode::Direct
         };
-        run_at_with_family(
+        run_at_with_options(
             size_mb,
             privacy,
             mode,
-            ip_family,
+            options,
             progress,
             Endpoints::for_route(self),
         )
@@ -302,10 +441,12 @@ fn cloudflare_request(request: RequestBuilder) -> RequestBuilder {
     request.header(header::REFERER, CLOUDFLARE_REFERER)
 }
 
+#[cfg(test)]
 fn client() -> reqwest::ClientBuilder {
     client_for(IpFamily::Auto)
 }
 
+#[cfg(test)]
 fn client_for(family: IpFamily) -> reqwest::ClientBuilder {
     let mut headers = header::HeaderMap::new();
     headers.insert(
@@ -337,6 +478,41 @@ fn client_for(family: IpFamily) -> reqwest::ClientBuilder {
     }
 }
 
+pub(crate) fn client_for_transport_proxy(
+    family: IpFamily,
+    transport: &ValidatedTransport,
+    effective_proxy: Option<&str>,
+) -> Result<reqwest::ClientBuilder, Error> {
+    let mut headers = header::HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        header::HeaderValue::from_static("identity"),
+    );
+    headers.insert(
+        header::USER_AGENT,
+        header::HeaderValue::from_static(concat!("wirepulse/", env!("CARGO_PKG_VERSION"))),
+    );
+    let builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(5));
+    let builder = match family {
+        IpFamily::Auto => builder,
+        IpFamily::V4 => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        IpFamily::V6 => builder.local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+    };
+    transport.apply_to_reqwest_with_proxy(builder, effective_proxy)
+}
+
 async fn ping(request: RequestBuilder) -> Result<reqwest::Response, Error> {
     let mut response = request.timeout(Duration::from_secs(5)).send().await?;
     if response.status() != StatusCode::OK {
@@ -365,11 +541,31 @@ async fn regional_ping(request: RequestBuilder) -> Result<reqwest::Response, Err
     Ok(response)
 }
 
+#[cfg(test)]
 async fn probe_at(origin: &str) -> Result<(), Error> {
-    ping(cloudflare_request(
-        client().build()?.get(format!("{origin}/__down?bytes=0")),
-    ))
-    .await?;
+    probe_at_with_transport(origin, &ValidatedTransport::default()).await
+}
+
+pub(crate) fn map_proxied_error(err: Error, proxied: bool) -> Error {
+    if proxied && matches!(err, Error::Connect) {
+        Error::Proxy
+    } else {
+        err
+    }
+}
+
+async fn probe_at_with_transport(
+    origin: &str,
+    transport: &ValidatedTransport,
+) -> Result<(), Error> {
+    let url = format!("{origin}/__down?bytes=0");
+    let effective_proxy = transport.proxy_for_url(&url)?;
+    let proxied = effective_proxy.is_some();
+    let http = client_for_transport_proxy(IpFamily::Auto, transport, effective_proxy.as_deref())?
+        .build()?;
+    ping(cloudflare_request(http.get(url)))
+        .await
+        .map_err(|err| map_proxied_error(err, proxied))?;
     Ok(())
 }
 
@@ -387,7 +583,9 @@ struct Session<'a> {
     client: Client,
     origins: Endpoints<'a>,
     private: bool,
+    proxied: bool,
     progress: watch::Sender<Progress>,
+    events: events::EventEmitter,
 }
 
 #[cfg(test)]
@@ -421,24 +619,49 @@ async fn run_at(
     progress: watch::Sender<Progress>,
     origins: Endpoints<'_>,
 ) -> Result<Measurement, Error> {
-    run_at_with_family(size_mb, privacy, mode, IpFamily::Auto, progress, origins).await
+    run_at_with_options(
+        size_mb,
+        privacy,
+        mode,
+        RunOptions::default(),
+        progress,
+        origins,
+    )
+    .await
 }
 
-async fn run_at_with_family(
+async fn run_at_with_options(
     size_mb: u32,
     privacy: bool,
     mode: Mode,
-    ip_family: IpFamily,
+    options: RunOptions,
     progress: watch::Sender<Progress>,
     origins: Endpoints<'_>,
 ) -> Result<Measurement, Error> {
     let mut route = origins.primary;
     let (down, up) = route.payload(size_mb)?;
+    let validated = options.transport.validate()?;
+    let primary_origin = if route == Route::Cloudflare {
+        origins.cloudflare
+    } else {
+        origins.hetzner
+    };
+    let effective_proxy = validated.proxy_for_url(primary_origin)?;
+    let proxied = effective_proxy.is_some();
+    let started_at_utc = now_utc_rfc3339_ms();
+    let emitter = events::EventEmitter::new(options.events, options.run_id, privacy, proxied);
     let run = Session {
-        client: client_for(ip_family).build()?,
+        client: client_for_transport_proxy(
+            options.ip_family,
+            &validated,
+            effective_proxy.as_deref(),
+        )?
+        .build()?,
         origins,
         private: privacy,
+        proxied,
         progress,
+        events: emitter.clone(),
     };
     let mut profile = Profile::default();
     if !privacy && route == Route::Cloudflare {
@@ -449,15 +672,36 @@ async fn run_at_with_family(
             profile: profile.clone(),
             ..Progress::default()
         });
-        profile::metadata(&run.client, origins.cloudflare, &mut profile).await;
+        profile::metadata(
+            &run.client,
+            origins.cloudflare,
+            route.download_host(),
+            proxied,
+            &mut profile,
+            &run.events,
+        )
+        .await;
     }
     let mut transfers = if mode == Mode::Loaded && route == Route::Cloudflare {
-        transfer::Transfers::with_probes_for(origins.cloudflare, ip_family)
+        transfer::Transfers::with_probes_for_transport(
+            origins.cloudflare,
+            options.ip_family,
+            &validated,
+            effective_proxy.as_deref(),
+            emitter,
+        )
     } else {
         transfer::Transfers::default()
     };
     let mut result = run
-        .attempt(down, up, route, &mut profile, &mut transfers)
+        .attempt(
+            down,
+            up,
+            route,
+            &mut profile,
+            &mut transfers,
+            &started_at_utc,
+        )
         .await;
     if route == Route::Cloudflare
         && mode == Mode::Fallback
@@ -467,7 +711,14 @@ async fn run_at_with_family(
         let (down, up) = route.payload(size_mb)?;
         transfers = transfers.retry();
         result = run
-            .attempt(down, up, route, &mut profile, &mut transfers)
+            .attempt(
+                down,
+                up,
+                route,
+                &mut profile,
+                &mut transfers,
+                &started_at_utc,
+            )
             .await;
     }
     if let Err(error) = &result {
@@ -537,6 +788,8 @@ fn failure_status(error: &Error, route: Route, phase: &str, loaded_latency: bool
     }
     let detail = match error {
         Error::Connect => "Cannot connect. Check network access",
+        Error::Tls => "TLS handshake failed. Check CA certificates",
+        Error::Proxy => "Proxy connection failed. Check proxy settings",
         Error::Timeout => "Request timed out. Try again later",
         Error::Transport => "Request interrupted. Try again later",
         Error::ReplyInterrupted => "Reply interrupted. Try again later",
@@ -556,13 +809,41 @@ impl Session<'_> {
             .header(header::RANGE, format!("bytes=0-{last}"))
     }
 
-    async fn send_ping(&self, alternate: bool) -> Result<reqwest::Response, Error> {
-        if alternate {
+    async fn send_ping(&self, route: Route) -> Result<reqwest::Response, Error> {
+        let alternate = route != Route::Cloudflare;
+        let start = Instant::now();
+        let res = if alternate {
             regional_ping(self.regional_file(0)).await
         } else {
             let url = format!("{}/__down?bytes=0", self.origins.cloudflare);
             ping(cloudflare_request(self.client.get(url))).await
         }
+        .map_err(|err| map_proxied_error(err, self.proxied));
+        let bytes = u64::from(alternate);
+        match &res {
+            Ok(resp) => self.events.emit(events::StepRecord {
+                phase: "ping",
+                method: "GET",
+                host: route.download_host(),
+                http_status: Some(resp.status().as_u16()),
+                bytes,
+                duration: start.elapsed(),
+                error_class: None,
+            }),
+            Err(err) => self.events.emit(events::StepRecord {
+                phase: "ping",
+                method: "GET",
+                host: route.download_host(),
+                http_status: match err {
+                    Error::Http(code) => Some(*code),
+                    _ => None,
+                },
+                bytes: 0,
+                duration: start.elapsed(),
+                error_class: Some(err.class()),
+            }),
+        }
+        res
     }
 
     async fn measure_latency(
@@ -590,7 +871,7 @@ impl Session<'_> {
             profile: profile.clone(),
             ..Progress::default()
         });
-        let warm = self.send_ping(alternate).await?;
+        let warm = self.send_ping(route).await?;
         profile::connection(profile, &warm, self.private);
         self.progress.send_modify(|p| {
             p.profile = profile.clone();
@@ -599,7 +880,7 @@ impl Session<'_> {
         let mut times = [0.0; 4];
         for (index, elapsed) in times.iter_mut().enumerate() {
             let start = Instant::now();
-            self.send_ping(alternate).await?;
+            self.send_ping(route).await?;
             *elapsed = start.elapsed().as_secs_f64() * 1000.0;
             self.progress.send_modify(|p| {
                 p.progress = (index + 1) as f64 * 0.05;
@@ -614,9 +895,10 @@ impl Session<'_> {
         &self,
         down: u32,
         down_bytes: usize,
-        alternate: bool,
+        route: Route,
         transfers: &mut transfer::Transfers,
     ) -> Result<f64, Error> {
+        let alternate = route != Route::Cloudflare;
         let get = if alternate {
             self.regional_file(down_bytes - 1)
         } else {
@@ -629,9 +911,35 @@ impl Session<'_> {
             p.phase = "download".into();
             p.status = format!("Downloading {down} MB");
         });
-        transfers
+        let start = Instant::now();
+        let res = transfers
             .download(get, down_bytes, alternate, &self.progress)
             .await
+            .map_err(|err| map_proxied_error(err, self.proxied));
+        match &res {
+            Ok(_) => self.events.emit(events::StepRecord {
+                phase: "download",
+                method: "GET",
+                host: route.download_host(),
+                http_status: Some(if alternate { 206 } else { 200 }),
+                bytes: u64::try_from(down_bytes).unwrap_or(u64::MAX),
+                duration: start.elapsed(),
+                error_class: None,
+            }),
+            Err(err) => self.events.emit(events::StepRecord {
+                phase: "download",
+                method: "GET",
+                host: route.download_host(),
+                http_status: match err {
+                    Error::Http(code) => Some(*code),
+                    _ => None,
+                },
+                bytes: 0,
+                duration: start.elapsed(),
+                error_class: Some(err.class()),
+            }),
+        }
+        res
     }
 
     async fn measure_upload(
@@ -655,7 +963,35 @@ impl Session<'_> {
             p.phase = "upload".into();
             p.status = format!("Uploading {up} MB");
         });
-        transfers.upload(post, up_bytes, &self.progress).await
+        let start = Instant::now();
+        let res = transfers
+            .upload(post, up_bytes, &self.progress)
+            .await
+            .map_err(|err| map_proxied_error(err, self.proxied));
+        match &res {
+            Ok(_) => self.events.emit(events::StepRecord {
+                phase: "upload",
+                method: "POST",
+                host: route.upload_host(),
+                http_status: Some(200),
+                bytes: u64::try_from(up_bytes).unwrap_or(u64::MAX),
+                duration: start.elapsed(),
+                error_class: None,
+            }),
+            Err(err) => self.events.emit(events::StepRecord {
+                phase: "upload",
+                method: "POST",
+                host: route.upload_host(),
+                http_status: match err {
+                    Error::Http(code) => Some(*code),
+                    _ => None,
+                },
+                bytes: 0,
+                duration: start.elapsed(),
+                error_class: Some(err.class()),
+            }),
+        }
+        res
     }
 
     async fn attempt(
@@ -665,13 +1001,14 @@ impl Session<'_> {
         route: Route,
         profile: &mut Profile,
         transfers: &mut transfer::Transfers,
+        started_at_utc: &str,
     ) -> Result<Measurement, Error> {
         let down_bytes = usize::try_from(down).map_err(|_| Error::InvalidSize)? * MB;
         let up_bytes = usize::try_from(up).map_err(|_| Error::InvalidSize)? * MB;
         let (ping_ms, jitter_ms) = self.measure_latency(route, profile).await?;
         self.progress.send_modify(|p| p.ping_ms = Some(ping_ms));
         let download_mbps = self
-            .measure_download(down, down_bytes, route != Route::Cloudflare, transfers)
+            .measure_download(down, down_bytes, route, transfers)
             .await?;
         let upload_mbps = self.measure_upload(up, up_bytes, route, transfers).await?;
         self.progress.send_modify(|p| {
@@ -679,6 +1016,10 @@ impl Session<'_> {
             p.status = "Measurement complete".into();
             p.progress = 1.0;
         });
+        let mut diagnostics = std::mem::take(&mut transfers.diagnostics);
+        diagnostics.started_at_utc = Some(started_at_utc.to_owned());
+        diagnostics.finished_at_utc = Some(now_utc_rfc3339_ms());
+        diagnostics.proxied = self.proxied;
         Ok(Measurement {
             ping_ms,
             jitter_ms,
@@ -687,7 +1028,7 @@ impl Session<'_> {
             down_mb: f64::from(down),
             up_mb: f64::from(up),
             profile: profile.clone(),
-            diagnostics: Some(std::mem::take(&mut transfers.diagnostics)),
+            diagnostics: Some(diagnostics),
         })
     }
 }
@@ -722,11 +1063,13 @@ mod wave_a_tests {
                 upload: "/missing-origin",
             },
             private: true,
+            proxied: false,
             progress,
+            events: events::EventEmitter::new(None, None, true, false),
         };
-        let direct_err = session.send_ping(false).await;
+        let direct_err = session.send_ping(Route::Cloudflare).await;
         assert!(matches!(direct_err, Err(Error::Transport)));
-        let regional_err = session.send_ping(true).await;
+        let regional_err = session.send_ping(Route::Nuremberg).await;
         assert!(matches!(regional_err, Err(Error::Transport)));
         let mut profile = Profile::default();
         let latency_err = session
@@ -776,16 +1119,91 @@ mod wave_a_tests {
         ping(v4_client.get(&url)).await?;
         let _: Result<(), tokio::task::JoinError> = server.await;
         let (tx, _) = watch::channel(Progress::default());
-        let bad_size = run_at_with_family(
+        let bad_size = run_at_with_options(
             0,
             true,
             Mode::Direct,
-            IpFamily::V4,
+            RunOptions {
+                ip_family: IpFamily::V4,
+                ..RunOptions::default()
+            },
             tx,
             Endpoints::for_route(Route::Cloudflare),
         )
         .await;
         assert!(matches!(bad_size, Err(Error::InvalidSize)));
+
+        // Direct negative witnesses for probe_with_transport, probe_at_with_transport,
+        // measure_with_options, measure_with_loaded_latency_and_options, measure_download,
+        // and measure_upload.
+        let bad_proxy_cfg = TransportConfig {
+            proxy: ProxyMode::Explicit("socks5://127.0.0.1:1080".into()),
+            ca_certs: Vec::new(),
+            use_env_ca: false,
+        };
+        assert!(matches!(
+            probe_with_transport(&bad_proxy_cfg).await,
+            Err(Error::InvalidProxy(_))
+        ));
+        assert!(matches!(
+            probe_at_with_transport("/missing-origin", &ValidatedTransport::default()).await,
+            Err(Error::Transport)
+        ));
+        let (opt_tx, _) = watch::channel(Progress::default());
+        assert!(matches!(
+            Route::Cloudflare
+                .measure_with_options(0, true, false, RunOptions::default(), opt_tx.clone())
+                .await,
+            Err(Error::InvalidSize)
+        ));
+        assert!(matches!(
+            measure_with_loaded_latency_and_options(0, true, RunOptions::default(), opt_tx.clone())
+                .await,
+            Err(Error::InvalidSize)
+        ));
+
+        let bad_session = Session {
+            client: client().build()?,
+            origins: Endpoints {
+                primary: Route::Cloudflare,
+                cloudflare: "/missing-origin",
+                hetzner: "/missing-origin",
+                upload: "/missing-origin",
+            },
+            private: true,
+            proxied: false,
+            progress: opt_tx,
+            events: events::EventEmitter::new(None, None, true, false),
+        };
+        let mut transfers = transfer::Transfers::default();
+        assert!(matches!(
+            bad_session
+                .measure_download(25, 25, Route::Cloudflare, &mut transfers)
+                .await,
+            Err(Error::Transport)
+        ));
+        assert!(matches!(
+            bad_session
+                .measure_upload(10, 10, Route::Cloudflare, &mut transfers)
+                .await,
+            Err(Error::Transport)
+        ));
+
+        // URL substring containing "proxy" or "tls" must not misclassify a connect error.
+        let closed = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|_| Error::Connect)?;
+        let closed_port = closed.local_addr().map_err(|_| Error::Connect)?.port();
+        drop(closed);
+        let url_with_keywords = format!("http://127.0.0.1:{closed_port}/proxy-tls-ssl-407");
+        let direct_err = client()
+            .build()?
+            .get(&url_with_keywords)
+            .send()
+            .await
+            .err()
+            .map(|e| classify_reqwest_error(&e, false));
+        assert!(matches!(direct_err, Some(Error::Connect)));
         Ok(())
     }
 }

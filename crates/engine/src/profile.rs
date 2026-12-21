@@ -1,9 +1,42 @@
-use crate::{Profile, transfer};
+use crate::{
+    Profile,
+    events::{ErrorClass, EventEmitter, StepRecord},
+    transfer,
+};
 use hyper_util::client::legacy::connect::HttpInfo;
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const VPN_TUNNEL_PREFIXES: [&str; 19] = [
+    "utun",
+    "tun",
+    "tap",
+    "wg",
+    "awg",
+    "tailscale",
+    "ipsec",
+    "xfrm",
+    "vti",
+    "zt",
+    "nordlynx",
+    "nordtun",
+    "proton",
+    "mullvad",
+    "cscotun",
+    "gpd",
+    "cloudflarewarp",
+    "warp",
+    "nebula",
+];
+
+pub(crate) fn is_vpn_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    VPN_TUNNEL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
 
 // Allow names, not terminal controls, line breaks, bidi overrides or markup.
 fn clean(text: &str) -> String {
@@ -37,26 +70,74 @@ fn edge(colo: &Value) -> String {
     }
 }
 
-pub(super) async fn metadata(client: &Client, origin: &str, profile: &mut Profile) {
-    let Ok(mut response) = crate::cloudflare_request(client.get(format!("{origin}/meta")))
+pub(super) async fn metadata(
+    client: &Client,
+    origin: &str,
+    host: &str,
+    proxied: bool,
+    profile: &mut Profile,
+    events: &EventEmitter,
+) {
+    let start = Instant::now();
+    let mut response = match crate::cloudflare_request(client.get(format!("{origin}/meta")))
         .timeout(Duration::from_secs(3))
         .send()
         .await
-    else {
-        return;
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            let class = crate::classify_reqwest_error(&err, proxied).class();
+            events.emit(StepRecord {
+                phase: "meta",
+                method: "GET",
+                host,
+                http_status: None,
+                bytes: 0,
+                duration: start.elapsed(),
+                error_class: Some(class),
+            });
+            return;
+        }
     };
-    if response.status() != StatusCode::OK {
+    let status = response.status();
+    if status != StatusCode::OK {
+        events.emit(StepRecord {
+            phase: "meta",
+            method: "GET",
+            host,
+            http_status: Some(status.as_u16()),
+            bytes: 0,
+            duration: start.elapsed(),
+            error_class: Some(ErrorClass::HttpStatus),
+        });
         return;
     }
     let mut body = Vec::new();
-    if transfer::read_body(&mut response, 32 * 1024, |chunk, _| {
+    if let Err(err) = transfer::read_body(&mut response, 32 * 1024, |chunk, _| {
         body.extend_from_slice(chunk)
     })
     .await
-    .is_err()
     {
+        events.emit(StepRecord {
+            phase: "meta",
+            method: "GET",
+            host,
+            http_status: Some(status.as_u16()),
+            bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
+            duration: start.elapsed(),
+            error_class: Some(err.class()),
+        });
         return;
     }
+    events.emit(StepRecord {
+        phase: "meta",
+        method: "GET",
+        host,
+        http_status: Some(status.as_u16()),
+        bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        duration: start.elapsed(),
+        error_class: None,
+    });
     let Ok(data) = serde_json::from_slice::<Value>(&body) else {
         return;
     };
@@ -115,29 +196,7 @@ pub(super) fn connection(profile: &mut Profile, response: &Response, private: bo
     };
     if let Some(interface) = interfaces.iter().find(|iface| iface.ip() == ip) {
         profile.iface = clean(&interface.name);
-        let name = profile.iface.to_ascii_lowercase();
-        let tunnels = [
-            "utun",
-            "tun",
-            "tap",
-            "wg",
-            "awg",
-            "tailscale",
-            "ipsec",
-            "xfrm",
-            "vti",
-            "zt",
-            "nordlynx",
-            "nordtun",
-            "proton",
-            "mullvad",
-            "cscotun",
-            "gpd",
-            "cloudflarewarp",
-            "warp",
-            "nebula",
-        ];
-        if tunnels.iter().any(|prefix| name.starts_with(prefix)) {
+        if is_vpn_interface(&profile.iface) {
             profile.vpn.clone_from(&profile.iface);
         }
     }

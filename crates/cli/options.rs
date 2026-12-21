@@ -1,8 +1,11 @@
 use crate::{Result, history::History, sla::Thresholds};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
-use wirepulse_core::{DEFAULT_PROBE_SAMPLES, IpFamily, ProbePreset, THEMES};
+use wirepulse_core::{
+    DEFAULT_PROBE_SAMPLES, IpFamily, MAX_CA_CERT_FILES, ProbePreset, ProxyMode, THEMES,
+    TransportConfig, validate_proxy_url,
+};
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
 pub enum Format {
@@ -76,6 +79,38 @@ pub struct Options {
     /// Constrain measurement sockets to IPv6.
     #[arg(long, global = true)]
     pub ipv6: bool,
+    /// Route requests through an explicit HTTP/HTTPS proxy (default: direct, no proxy).
+    #[arg(
+        long,
+        global = true,
+        value_name = "URL",
+        conflicts_with = "use_env_proxy"
+    )]
+    pub proxy: Option<String>,
+    /// Opt in to standard HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY variables.
+    #[arg(long, global = true)]
+    pub use_env_proxy: bool,
+    /// Add a PEM root CA bundle on top of OS trust roots (repeatable, max 8).
+    #[arg(long, global = true, value_name = "PATH", action = ArgAction::Append)]
+    pub ca_cert: Vec<PathBuf>,
+    /// Opt in to PEM root CA bundles from CURL_CA_BUNDLE (additive) and SSL_CERT_FILE.
+    #[arg(long, global = true)]
+    pub use_env_ca: bool,
+    /// Inspect ambient proxy vars, case conflicts, NO_PROXY loopback, and CA bundles (doctor only).
+    #[arg(long, global = true)]
+    pub agent_env: bool,
+    /// Inspect local IPv4/IPv6/VPN interface balance (doctor only; zero outbound packets).
+    #[arg(long, global = true)]
+    pub dual_stack: bool,
+    /// Check 127.0.0.1 vs ::1 listener parity on an explicit loopback port (doctor only, repeatable).
+    #[arg(
+        long,
+        global = true,
+        value_name = "PORT",
+        value_parser = clap::value_parser!(u16).range(1..=65535),
+        action = ArgAction::Append
+    )]
+    pub loopback_port: Vec<u16>,
     /// Path to a JSON configuration file (overrides WIREPULSE_CONFIG).
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -301,6 +336,8 @@ pub struct Sources {
     pub loaded_latency: Source,
     pub latency: Source,
     pub ip_family: Source,
+    pub proxy: Source,
+    pub ca_certs: Source,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,6 +371,7 @@ pub struct Settings {
     pub route: wirepulse_core::Route,
     pub loaded_latency: bool,
     pub ip_family: IpFamily,
+    pub transport: TransportConfig,
     #[cfg(feature = "tui")]
     pub offline: bool,
     pub latency: bool,
@@ -412,6 +450,75 @@ fn read_config_file(path: &std::path::Path, explicit: bool) -> Result<(Config, b
     }
 }
 
+fn resolve_transport(args: &Options) -> Result<(TransportConfig, Source, Source)> {
+    let (proxy_mode, proxy_source) = if let Some(raw) = &args.proxy {
+        let normalized = validate_proxy_url(raw)?;
+        (ProxyMode::Explicit(normalized), Source::Cli)
+    } else if args.use_env_proxy {
+        (ProxyMode::Environment, Source::Env)
+    } else {
+        (ProxyMode::None, Source::Default)
+    };
+    if args.ca_cert.len() > MAX_CA_CERT_FILES {
+        return Err(format!("At most {MAX_CA_CERT_FILES} --ca-cert files are permitted").into());
+    }
+    let ca_certs_source = if !args.ca_cert.is_empty() {
+        Source::Cli
+    } else if args.use_env_ca {
+        Source::Env
+    } else {
+        Source::Default
+    };
+    Ok((
+        TransportConfig {
+            proxy: proxy_mode,
+            ca_certs: args.ca_cert.clone(),
+            use_env_ca: args.use_env_ca,
+        },
+        proxy_source,
+        ca_certs_source,
+    ))
+}
+
+fn resolve_theme(args: &Options, cfg: &Config) -> Result<(usize, Source)> {
+    let (theme_name, theme_source) = if let Some(t) = &args.theme {
+        (t.clone(), Source::Cli)
+    } else if let Ok(t) = env::var("WIREPULSE_THEME") {
+        (t, Source::Env)
+    } else if let Some(t) = &cfg.theme {
+        (t.clone(), Source::Config)
+    } else {
+        ("default".into(), Source::Default)
+    };
+    let theme = THEMES
+        .iter()
+        .position(|v| *v == theme_name)
+        .ok_or_else(|| format!("Unknown theme. Choose {}", THEMES.join(", ")))?;
+    Ok((theme, theme_source))
+}
+
+fn resolve_privacy(args: &Options, cfg: &Config) -> (bool, Source) {
+    if args.privacy {
+        (true, Source::Cli)
+    } else if args.no_privacy {
+        (false, Source::Cli)
+    } else if let Some(p) = cfg.privacy {
+        (p, Source::Config)
+    } else {
+        (false, Source::Default)
+    }
+}
+
+fn resolve_ip_family(args: &Options) -> (IpFamily, Source) {
+    if args.ipv4 {
+        (IpFamily::V4, Source::Cli)
+    } else if args.ipv6 {
+        (IpFamily::V6, Source::Cli)
+    } else {
+        (IpFamily::Auto, Source::Default)
+    }
+}
+
 impl Settings {
     pub fn load(args: &Options) -> Result<Self> {
         Self::load_with_prefs(args, true)
@@ -434,7 +541,7 @@ impl Settings {
         let (cfg, config_loaded) = read_config_file(&config_path, explicit_cfg)?;
         let (raw_path, db_source) = if let Some(db) = &args.db {
             (db.clone(), Source::Cli)
-        } else if let Some(db) = cfg.db {
+        } else if let Some(db) = cfg.db.clone() {
             (db, Source::Config)
         } else {
             (dir.join("history.db"), Source::Default)
@@ -451,20 +558,7 @@ impl Settings {
             (25, Source::Default)
         };
         wirepulse_core::payload(size)?;
-        let configured_theme = cfg.theme.is_some();
-        let (theme_name, theme_source) = if let Some(t) = &args.theme {
-            (t.clone(), Source::Cli)
-        } else if let Ok(t) = env::var("WIREPULSE_THEME") {
-            (t, Source::Env)
-        } else if let Some(t) = cfg.theme {
-            (t, Source::Config)
-        } else {
-            ("default".into(), Source::Default)
-        };
-        let theme = THEMES
-            .iter()
-            .position(|v| *v == theme_name)
-            .ok_or_else(|| format!("Unknown theme. Choose {}", THEMES.join(", ")))?;
+        let (theme, theme_source) = resolve_theme(args, &cfg)?;
         let dumb = env::var("TERM").is_ok_and(|t| t == "dumb");
         let (no_color, no_color_source) = resolve_no_color(ColorInputs {
             cli_no_color: args.no_color,
@@ -477,22 +571,10 @@ impl Settings {
             cfg_color: cfg.color,
         });
         let (ascii, ascii_source) = resolve_ascii(args.no_unicode, args.unicode, dumb, cfg.unicode);
-        let (private, privacy_source) = if args.privacy {
-            (true, Source::Cli)
-        } else if args.no_privacy {
-            (false, Source::Cli)
-        } else if let Some(p) = cfg.privacy {
-            (p, Source::Config)
-        } else {
-            (false, Source::Default)
-        };
-        let (ip_family, ip_source) = if args.ipv4 {
-            (IpFamily::V4, Source::Cli)
-        } else if args.ipv6 {
-            (IpFamily::V6, Source::Cli)
-        } else {
-            (IpFamily::Auto, Source::Default)
-        };
+        let (private, privacy_source) = resolve_privacy(args, &cfg);
+        let (ip_family, ip_source) = resolve_ip_family(args);
+        let (transport, proxy_source, ca_certs_source) = resolve_transport(args)?;
+        let cli_or_default = |set: bool| if set { Source::Cli } else { Source::Default };
         let mut settings = Self {
             path,
             size,
@@ -513,6 +595,7 @@ impl Settings {
             loaded_latency: args.loaded_latency,
             route: args.route.unwrap_or_default(),
             ip_family,
+            transport,
             #[cfg(feature = "tui")]
             offline: args.offline,
             latency: false,
@@ -527,36 +610,18 @@ impl Settings {
                 privacy: privacy_source,
                 no_color: no_color_source,
                 ascii: ascii_source,
-                route: if args.route.is_some() {
-                    Source::Cli
-                } else {
-                    Source::Default
-                },
-                timeout: if args.timeout_ms.is_some() {
-                    Source::Cli
-                } else {
-                    Source::Default
-                },
-                save: if args.save || args.no_save {
-                    Source::Cli
-                } else {
-                    Source::Default
-                },
-                fallback: if args.fallback {
-                    Source::Cli
-                } else {
-                    Source::Default
-                },
-                loaded_latency: if args.loaded_latency {
-                    Source::Cli
-                } else {
-                    Source::Default
-                },
+                route: cli_or_default(args.route.is_some()),
+                timeout: cli_or_default(args.timeout_ms.is_some()),
+                save: cli_or_default(args.save || args.no_save),
+                fallback: cli_or_default(args.fallback),
+                loaded_latency: cli_or_default(args.loaded_latency),
                 latency: Source::Default,
                 ip_family: ip_source,
+                proxy: proxy_source,
+                ca_certs: ca_certs_source,
             },
             configured_size: cfg.size.is_some(),
-            configured_theme,
+            configured_theme: cfg.theme.is_some(),
             configured_privacy: cfg.privacy.is_some(),
         };
         if restore_prefs && let Some(db) = History::preferences(&settings.path)? {

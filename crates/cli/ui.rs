@@ -288,7 +288,8 @@ impl App {
             self.settings.timeout,
             route,
         )?
-        .with_ip_family(self.settings.ip_family);
+        .with_ip_family(self.settings.ip_family)
+        .with_transport(self.settings.transport.clone());
         let grant = if self.view.loaded_latency {
             grant.with_loaded_latency()?
         } else {

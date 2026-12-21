@@ -14,7 +14,8 @@ use std::{
     time::Duration,
 };
 use wirepulse_core::{
-    MAX_PROBE_TARGETS, ProbeGrant, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport, ProbeTarget,
+    MAX_PROBE_TARGETS, ProbeGrant, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
+    ProbeTarget, new_run_id, now_utc_rfc3339_ms, proxy_env_present,
 };
 
 pub struct ProbeArgs<'a> {
@@ -145,8 +146,12 @@ fn print_dry_run(
         "ip_family": settings.ip_family.as_str(),
         "allow_local": probe.allow_local,
         "allow_insecure_http": probe.allow_insecure_http,
+        "proxied": settings.transport.is_proxied(),
+        "proxy_env_present": proxy_env_present(),
+        "ca_certs_count": settings.transport.ca_certs.len(),
+        "use_env_ca": settings.transport.use_env_ca,
         "targets": targets,
-        "note": "Measures edge transport latency only (DNS, cold HTTP HEAD handshake, warm RTT). Sends no API keys, tokens, or inference payloads."
+        "note": "Measures edge transport latency only (DNS, TCP, TLS, cold HTTP HEAD header, warm RTT). Sends no API keys, tokens, or inference payloads."
     });
     if matches!(format, Format::Json | Format::Ndjson) {
         return report::json_line(&payload);
@@ -178,42 +183,56 @@ fn status_cell(item: &ProbeOutcome) -> String {
     }
 }
 
-fn print_report(
-    probe_report: &ProbeReport,
-    assertions: Option<&Assertions>,
+struct PrintOpts<'a> {
+    assertions: Option<&'a Assertions>,
     all_ok: bool,
     format: Format,
     privacy: bool,
     ascii: bool,
-) -> Result<()> {
-    if matches!(format, Format::Json | Format::Ndjson) {
+    stream: bool,
+    run_id: Option<&'a str>,
+}
+
+fn print_report(probe_report: &ProbeReport, opts: &PrintOpts<'_>) -> Result<()> {
+    if matches!(opts.format, Format::Json | Format::Ndjson) {
         let mut val = serde_json::to_value(probe_report)?;
         if let Some(map) = val.as_object_mut() {
-            map.insert("ok".into(), json!(all_ok));
-            map.insert("privacy_mode".into(), json!(privacy));
-            if let Some(a) = assertions {
+            if opts.stream {
+                map.insert("event".into(), json!("result"));
+                map.insert("ts_utc".into(), json!(now_utc_rfc3339_ms()));
+                if let Some(id) = opts.run_id {
+                    map.insert("run_id".into(), json!(id));
+                }
+            }
+            map.insert("ok".into(), json!(opts.all_ok));
+            map.insert("privacy_mode".into(), json!(opts.privacy));
+            if let Some(a) = opts.assertions {
                 map.insert("assertions".into(), serde_json::to_value(a)?);
             }
         }
-        return report::response(&val, u8::from(!all_ok));
+        return report::response(&val, u8::from(!opts.all_ok));
     }
 
     let mut out = io::stdout().lock();
-    if format == Format::Csv {
+    if opts.format == Format::Csv {
         writeln!(
             out,
-            "label,host,transport_ok,http_status,status_class,dns_ms,cold_ms,warm_median_ms,jitter_ms,samples,error_class"
+            "label,host,transport_ok,http_status,status_class,dns_ms,tcp_ms,tls_ms,http_header_ms,cold_ms,warm_median_ms,jitter_ms,samples,error_class"
         )?;
         for item in &probe_report.results {
             writeln!(
                 out,
-                "{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 report::csv_field(&item.label),
                 report::csv_field(&item.host),
                 item.transport_ok,
                 item.http_status.map_or_else(String::new, |c| c.to_string()),
                 item.status_class.map_or("", |c| c.as_str()),
                 item.dns_ms.map_or_else(String::new, |v| format!("{v:.1}")),
+                item.tcp_ms.map_or_else(String::new, |v| format!("{v:.1}")),
+                item.tls_ms.map_or_else(String::new, |v| format!("{v:.1}")),
+                item.http_header_ms
+                    .map_or_else(String::new, |v| format!("{v:.1}")),
                 item.cold_ms.map_or_else(String::new, |v| format!("{v:.1}")),
                 item.warm_median_ms
                     .map_or_else(String::new, |v| format!("{v:.1}")),
@@ -225,14 +244,17 @@ fn print_report(
         }
         return Ok(());
     }
-    if format == Format::Simple {
+    if opts.format == Format::Simple {
         for item in &probe_report.results {
             writeln!(
                 out,
-                "{}\t{}\tdns={}ms\tcold={}ms\twarm={}ms\tjitter={}ms\t{}",
+                "{}\t{}\tdns={}ms\ttcp={}ms\ttls={}ms\thdr={}ms\tcold={}ms\twarm={}ms\tjitter={}ms\t{}",
                 item.label,
                 item.host,
                 fmt_opt_ms(item.dns_ms),
+                fmt_opt_ms(item.tcp_ms),
+                fmt_opt_ms(item.tls_ms),
+                fmt_opt_ms(item.http_header_ms),
                 fmt_opt_ms(item.cold_ms),
                 fmt_opt_ms(item.warm_median_ms),
                 fmt_opt_ms(item.jitter_ms),
@@ -240,25 +262,33 @@ fn print_report(
             )?;
         }
     } else {
-        let sep = if ascii { "-" } else { "—" };
+        let sep = if opts.ascii { "-" } else { "—" };
+        let proxy_note = if probe_report.proxied {
+            ", proxied"
+        } else {
+            ""
+        };
         writeln!(
             out,
-            "Edge transport probe (DNS/TCP/TLS/HEAD only {sep} not model inference; {} samples/target, IP: {})",
+            "Edge transport probe (DNS/TCP/TLS/HEAD only {sep} not model inference; {} samples/target, IP: {}{proxy_note})",
             probe_report.samples_per_target,
             probe_report.ip_family.as_str()
         )?;
         writeln!(
             out,
-            "{:<15} {:<34} {:>7} {:>8} {:>8} {:>7}  Status",
-            "Target", "Host", "DNS ms", "Cold ms", "Warm ms", "Jit ms"
+            "{:<14} {:<28} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6}  Status",
+            "Target", "Host", "DNS", "TCP", "TLS", "HDR", "Cold", "Warm", "Jit"
         )?;
         for item in &probe_report.results {
             writeln!(
                 out,
-                "{:<15} {:<34} {:>7} {:>8} {:>8} {:>7}  {}",
+                "{:<14} {:<28} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6}  {}",
                 item.label,
                 item.host,
                 fmt_opt_ms(item.dns_ms),
+                fmt_opt_ms(item.tcp_ms),
+                fmt_opt_ms(item.tls_ms),
+                fmt_opt_ms(item.http_header_ms),
                 fmt_opt_ms(item.cold_ms),
                 fmt_opt_ms(item.warm_median_ms),
                 fmt_opt_ms(item.jitter_ms),
@@ -266,7 +296,7 @@ fn print_report(
             )?;
         }
     }
-    if let Some(a) = assertions {
+    if let Some(a) = opts.assertions {
         writeln!(out, "Assertions: {}", a.summary_line())?;
     }
     Ok(())
@@ -289,8 +319,33 @@ pub async fn run(args: &Options, settings: &Settings, probe: &ProbeArgs<'_>) -> 
     }
 
     let timeout = settings.timeout.min(Duration::from_secs(60));
-    let grant = ProbeGrant::new(targets, probe.count, settings.ip_family, policy, timeout)?;
-    let mut probe_report = grant.run().await?;
+    let run_id = new_run_id();
+    let mut grant = ProbeGrant::new(targets, probe.count, settings.ip_family, policy, timeout)?
+        .with_transport(settings.transport.clone())
+        .with_privacy(settings.private);
+    let mut probe_report = if args.stream {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(256);
+        grant = grant.with_events(ev_tx, run_id.clone());
+        let mut fut = std::pin::pin!(grant.run());
+        let mut open = true;
+        let result = loop {
+            tokio::select! {
+                res = &mut fut => break res,
+                maybe = ev_rx.recv(), if open => {
+                    match maybe {
+                        Some(ev) => report::stream_http_step(&ev)?,
+                        None => open = false,
+                    }
+                }
+            }
+        };
+        while let Ok(ev) = ev_rx.try_recv() {
+            report::stream_http_step(&ev)?;
+        }
+        result?
+    } else {
+        grant.run().await?
+    };
     if settings.private {
         probe_report.redact();
     }
@@ -302,11 +357,15 @@ pub async fn run(args: &Options, settings: &Settings, probe: &ProbeArgs<'_>) -> 
 
     print_report(
         &probe_report,
-        assertions.as_ref(),
-        all_ok,
-        format,
-        settings.private,
-        settings.ascii,
+        &PrintOpts {
+            assertions: assertions.as_ref(),
+            all_ok,
+            format,
+            privacy: settings.private,
+            ascii: settings.ascii,
+            stream: args.stream,
+            run_id: args.stream.then_some(run_id.as_str()),
+        },
     )?;
     Ok(if all_ok {
         ExitCode::SUCCESS

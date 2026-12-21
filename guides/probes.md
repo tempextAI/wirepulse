@@ -7,10 +7,10 @@
 | Measured | Not measured |
 | --- | --- |
 | DNS lookup time (`dns_ms`) | API key validity or account quota |
-| Cold HTTP `HEAD` handshake time (`cold_ms`: TCP + TLS + first response status line) | Model inference queueing, time to first token (TTFT), or tokens per second |
+| Cold handshake split into TCP connect (`tcp_ms`), TLS handshake (`tls_ms`), HTTP header (`http_header_ms`), and combined `cold_ms` | Model inference queueing, time to first token (TTFT), or tokens per second |
 | Warm keep-alive median RTT (`warm_median_ms`) across samples `2..=N` | Response body download time (bodies are never read) |
 | Inter-sample warm jitter (`jitter_ms`) | Redirect chains (`redirect::Policy::none()`) |
-| Negotiated HTTP version (`HTTP/1.1` / `HTTP/2`), IP family, and status class | Speed-test history baselines (`probe` never opens or writes `history.db`) |
+| Negotiated HTTP version, IP family, status class, UTC timestamps (`started_at_utc`/`finished_at_utc`), and redacted `http_step` NDJSON streaming (`--ndjson --stream`) | Speed-test history baselines (`probe` never opens or writes `history.db`) |
 
 Every structured report stamps `"scope": "edge_transport_only"` and `"measures_inference": false`.
 
@@ -75,7 +75,7 @@ wirepulse probe --set local-llm --allow-local --allow-insecure-http --ipv4
 2. **WHATWG URL canonicalization:** Inputs parse through `reqwest::Url::parse` so non-canonical IPv4 forms (hex, integer, octal, shorthand) and IPv6 literals canonicalize identically to outbound dialing and are checked before any socket call.
 3. **Single-resolve fail-closed DNS pinning:** DNS resolves once via `tokio::net::lookup_host`. Every returned address is checked against the IP policy before IP-family filtering, and a fail-closed `PinnedResolver` binds the HTTP client strictly to the validated address.
 4. **Private and metadata range blocking:** Loopback (`127.0.0.0/8`, `::1`), RFC 1918 private ranges, RFC 6598 shared/CGNAT space, and IPv6 ULA (`fc00::/7`) require `--allow-local`. Unspecified, multicast, reserved, deprecated site-local (`fec0::/10`), and link-local / cloud metadata addresses (`169.254.0.0/16`, RFC 6598 cloud metadata, `fe80::/10`, `fd00:ec2::254`) stay blocked even when `--allow-local` is set. Embedded-IPv4 IPv6 prefixes (`::ffff:0:0/96`, SIIT, IPv4-compatible, NAT64, 6to4) are unwrapped and checked against the same IPv4 policy (with local-use NAT64 `64:ff9b:1::/48` also requiring `--allow-local`).
-5. **Bounded stateless execution:** Caps at `16` targets, `10` samples per target, `5 s` per sample, and `60 s` overall deadline; sends zero redirects, zero retries, and no proxy traversal (`.no_proxy()`); never opens or writes `~/.wirepulse/history.db`.
+5. **Bounded stateless execution and explicit proxy/CA opt-in:** Caps at `16` targets, `10` samples per target, `5 s` per sample, and `60 s` overall deadline; sends zero redirects, zero retries, and enforces `.no_proxy()` by default; never opens or writes `~/.wirepulse/history.db`. Opt into corporate or debugging proxies with `--proxy <URL>` or `--use-env-proxy` (per-target `NO_PROXY` rules keep bypassed targets on SSRF-pinned direct connections) and additive PEM trust roots with `--ca-cert <PATH>` or `--use-env-ca` (up to `8` files, `4 MiB` each; certificate verification is never disabled).
 
 ## Output formats and CI/SLA checks
 

@@ -2,8 +2,10 @@ mod fixture;
 mod loaded;
 
 use crate::{
-    Endpoints, Error, Profile, Progress, Route, Session, client, latency, measure_at, ping,
-    probe_at,
+    Endpoints, Error, ErrorClass, IpFamily, Mode, Profile, Progress, ProxyMode, Route, RunOptions,
+    Session, TransportConfig, client,
+    events::EventEmitter,
+    latency, measure_at, ping, probe_at, run_at_with_options,
     transfer::{Transfers, read_body},
 };
 use fixture::{Fixture, exercise};
@@ -720,7 +722,9 @@ async fn rejected_attempt_cannot_publish_a_result_or_trigger_its_own_retry() -> 
         client: client().build()?,
         origins: fixture.endpoints(),
         private: true,
+        proxied: false,
         progress,
+        events: EventEmitter::new(None, None, true, false),
     };
     let server = async { fixture.request(PING).await?.reply(403, "").await };
     let check = async {
@@ -732,7 +736,8 @@ async fn rejected_attempt_cannot_publish_a_result_or_trigger_its_own_retry() -> 
                     10,
                     Route::Cloudflare,
                     &mut profile,
-                    &mut Transfers::default()
+                    &mut Transfers::default(),
+                    "2026-12-20T23:00:00.000Z"
                 )
                 .await,
             Err(Error::Http(403))
@@ -883,5 +888,91 @@ async fn deadline_during_metadata_still_identifies_cloudflare() -> TestResult {
         progress.status,
         "Cloudflare latency failed. Test deadline expired"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_step_events_and_utc_diagnostics_emit_on_loopback_run() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let (tx, _) = watch::channel(Progress::default());
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(64);
+    let server = async {
+        let mut get = fixture.download(25_000_000).await?;
+        get.data(25_000_000).await?;
+        let mut post = fixture.request("POST /__up").await?;
+        post.read_payload(10_000_000).await?;
+        post.reply(200, "").await?;
+        Ok(())
+    };
+    let options = RunOptions {
+        ip_family: IpFamily::V4,
+        transport: TransportConfig::default(),
+        events: Some(ev_tx),
+        run_id: Some("aabbccdd00112233".into()),
+    };
+    let measurement = exercise(
+        server,
+        run_at_with_options(25, true, Mode::Direct, options, tx, fixture.endpoints()),
+    )
+    .await??;
+    let diag = measurement
+        .diagnostics
+        .as_ref()
+        .ok_or("missing diagnostics")?;
+    assert!(!diag.proxied);
+    assert!(
+        diag.started_at_utc
+            .as_deref()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+    assert!(
+        diag.finished_at_utc
+            .as_deref()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+
+    const MAX_TEST_EVENTS: usize = 64;
+    let mut events = Vec::new();
+    for _ in 0..MAX_TEST_EVENTS {
+        let Ok(ev) = ev_rx.try_recv() else { break };
+        events.push(ev);
+    }
+    assert_eq!(events.len(), 7);
+    assert!(events.iter().all(|e| e.run_id == "aabbccdd00112233"
+        && e.host == "redacted"
+        && !e.proxied
+        && e.error_class.is_none()));
+    assert_eq!(events.iter().filter(|e| e.phase == "ping").count(), 5);
+    assert_eq!(events.iter().filter(|e| e.phase == "download").count(), 1);
+    assert_eq!(events.iter().filter(|e| e.phase == "upload").count(), 1);
+
+    // Explicit proxy pointing to a closed loopback port classifies as ErrorClass::Proxy.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let closed_port = closed_listener.local_addr()?.port();
+    drop(closed_listener);
+    let (tx2, _) = watch::channel(Progress::default());
+    let proxied_opts = RunOptions {
+        ip_family: IpFamily::V4,
+        transport: TransportConfig {
+            proxy: ProxyMode::Explicit(format!("http://127.0.0.1:{closed_port}")),
+            ca_certs: Vec::new(),
+            use_env_ca: false,
+        },
+        events: None,
+        run_id: None,
+    };
+    let proxy_err = run_at_with_options(
+        25,
+        true,
+        Mode::Direct,
+        proxied_opts,
+        tx2,
+        fixture.endpoints(),
+    )
+    .await;
+    assert!(matches!(proxy_err, Err(Error::Proxy)));
+    if let Err(err) = proxy_err {
+        assert_eq!(err.class(), ErrorClass::Proxy);
+    }
     Ok(())
 }

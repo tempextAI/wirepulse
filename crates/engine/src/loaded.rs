@@ -1,4 +1,9 @@
-use crate::{IpFamily, client_for, ping};
+use crate::{
+    IpFamily, Route, client_for_transport_proxy,
+    events::{EventEmitter, StepRecord},
+    map_proxied_error, ping,
+    transport::ValidatedTransport,
+};
 use reqwest::Client;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -15,18 +20,36 @@ pub(super) struct Position {
 pub(super) struct Probes {
     client: Option<Client>,
     url: String,
+    proxied: bool,
+    events: EventEmitter,
 }
 
 impl Probes {
     #[cfg(test)]
     pub fn new(origin: &str) -> Self {
-        Self::new_with_family(origin, IpFamily::Auto)
+        Self::new_with_transport(
+            origin,
+            IpFamily::Auto,
+            &ValidatedTransport::default(),
+            None,
+            EventEmitter::new(None, None, true, false),
+        )
     }
 
-    pub fn new_with_family(origin: &str, ip_family: IpFamily) -> Self {
+    pub fn new_with_transport(
+        origin: &str,
+        ip_family: IpFamily,
+        transport: &ValidatedTransport,
+        effective_proxy: Option<&str>,
+        events: EventEmitter,
+    ) -> Self {
         Self {
-            client: client_for(ip_family).build().ok(),
+            client: client_for_transport_proxy(ip_family, transport, effective_proxy)
+                .ok()
+                .and_then(|b| b.build().ok()),
             url: format!("{origin}/__down?bytes=0"),
+            proxied: effective_proxy.is_some(),
+            events,
         }
     }
 
@@ -47,7 +70,15 @@ impl Probes {
             tokio::select! {
                 biased;
                 _ = end.wait_for(|p| p.closed || p.bytes >= bytes) => Ok(()),
-                result = collect(http, &self.url, &mut samples, position, bytes) => result,
+                result = collect(
+                    http,
+                    &self.url,
+                    self.proxied,
+                    &mut samples,
+                    position,
+                    bytes,
+                    &self.events,
+                ) => result,
             }
         };
         tokio::pin!(transfer);
@@ -70,11 +101,14 @@ impl Probes {
 async fn collect(
     http: &Client,
     url: &str,
+    proxied: bool,
     samples: &mut Vec<f64>,
     mut position: watch::Receiver<Position>,
     bytes: usize,
+    events: &EventEmitter,
 ) -> Result<(), crate::Error> {
     let mut previous = 0;
+    let host = Route::Cloudflare.download_host();
     for index in 0..MAX_LOADED_PROBES_PER_DIRECTION {
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -93,17 +127,47 @@ async fn collect(
         }
         let request = crate::cloudflare_request(http.get(url));
         let start = Instant::now();
-        ping(request).await?;
-        let elapsed = start.elapsed();
-        let after = *position.borrow();
-        if after.closed || after.bytes >= bytes {
-            break;
+        match ping(request)
+            .await
+            .map_err(|err| map_proxied_error(err, proxied))
+        {
+            Ok(resp) => {
+                let elapsed = start.elapsed();
+                events.emit(StepRecord {
+                    phase: "loaded_probe",
+                    method: "GET",
+                    host,
+                    http_status: Some(resp.status().as_u16()),
+                    bytes: 0,
+                    duration: elapsed,
+                    error_class: None,
+                });
+                let after = *position.borrow();
+                if after.closed || after.bytes >= bytes {
+                    break;
+                }
+                // A request that completes wholly inside a stall is not a sample.
+                if index > 0 && after.bytes > before.bytes {
+                    samples.push(elapsed.as_secs_f64() * 1000.0);
+                }
+                previous = after.bytes;
+            }
+            Err(err) => {
+                events.emit(StepRecord {
+                    phase: "loaded_probe",
+                    method: "GET",
+                    host,
+                    http_status: match &err {
+                        crate::Error::Http(code) => Some(*code),
+                        _ => None,
+                    },
+                    bytes: 0,
+                    duration: start.elapsed(),
+                    error_class: Some(err.class()),
+                });
+                return Err(err);
+            }
         }
-        // A request that completes wholly inside a stall is not a sample.
-        if index > 0 && after.bytes > before.bytes {
-            samples.push(elapsed.as_secs_f64() * 1000.0);
-        }
-        previous = after.bytes;
     }
     Ok(())
 }
@@ -124,13 +188,23 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_probe_request_fails_before_collecting_a_sample() -> Result<(), crate::Error> {
-        let http = client_for(IpFamily::Auto).build()?;
+        let http = crate::client_for(IpFamily::Auto).build()?;
         let mut samples = Vec::new();
         let (_tx, position) = watch::channel(Position {
             bytes: 1,
             closed: false,
         });
-        let result = collect(&http, "/missing-origin", &mut samples, position, 2).await;
+        let emitter = EventEmitter::new(None, None, true, false);
+        let result = collect(
+            &http,
+            "/missing-origin",
+            false,
+            &mut samples,
+            position,
+            2,
+            &emitter,
+        )
+        .await;
         assert!(matches!(result, Err(crate::Error::Transport)));
         assert!(samples.is_empty());
         Ok(())

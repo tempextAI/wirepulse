@@ -5,10 +5,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub use wirepulse_engine::{
-    DEFAULT_PROBE_SAMPLES, Diagnostics, IpFamily, LoadedLatency, MAX_LOADED_PROBES_PER_DIRECTION,
-    MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, Measurement, ProbeErrorClass, ProbeOutcome, ProbePolicy,
-    ProbePreset, ProbeReport, ProbeTarget, Profile, Progress, Route, StatusClass, payload, probe,
-    validate_ip,
+    AgentEnvReport, CaBundleCheck, CaBundleStatus, DEFAULT_PROBE_SAMPLES, Diagnostics,
+    DualStackReport, EnvIssue, ErrorClass, EventSink, HttpStepEvent, IpFamily, IssueSeverity,
+    LoadedLatency, LoopbackPortCheck, MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES,
+    MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOOPBACK_PORTS, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS,
+    Measurement, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset,
+    ProbeReport, ProbeTarget, Profile, Progress, ProxyCaseConflict, ProxyMode, Route, RunOptions,
+    StatusClass, TransportConfig, inspect_agent_env, inspect_dual_stack, new_run_id,
+    now_utc_rfc3339_ms, payload, probe, probe_with_transport, proxy_env_present,
+    redacted_proxy_url, validate_ip, validate_proxy_url,
 };
 
 pub const NAME: &str = "WirePulse";
@@ -35,6 +40,9 @@ pub struct Grant {
     loaded_latency: bool,
     route: Route,
     ip_family: IpFamily,
+    transport: TransportConfig,
+    events: Option<EventSink>,
+    run_id: Option<String>,
     deadline: Instant,
 }
 
@@ -70,6 +78,9 @@ impl Grant {
             loaded_latency: false,
             route,
             ip_family: IpFamily::Auto,
+            transport: TransportConfig::default(),
+            events: None,
+            run_id: None,
             deadline: Instant::now() + duration,
         })
     }
@@ -77,6 +88,19 @@ impl Grant {
     /// Constrain measurement sockets to IPv4 or IPv6 when requested.
     pub fn with_ip_family(mut self, ip_family: IpFamily) -> Self {
         self.ip_family = ip_family;
+        self
+    }
+
+    /// Configure explicit proxy and/or additive PEM root CA bundles.
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Attach a bounded `http_step` event sink and correlation run ID.
+    pub fn with_events(mut self, events: EventSink, run_id: String) -> Self {
+        self.events = Some(events);
+        self.run_id = Some(run_id);
         self
     }
 
@@ -95,22 +119,28 @@ impl Grant {
             return Err("Grant expired".into());
         }
         progress.send_replace(Progress::default());
+        let options = RunOptions {
+            ip_family: self.ip_family,
+            transport: self.transport.clone(),
+            events: self.events.clone(),
+            run_id: self.run_id.clone(),
+        };
         let measurement = async {
             if self.loaded_latency {
-                wirepulse_engine::measure_with_loaded_latency_and_ip_family(
+                wirepulse_engine::measure_with_loaded_latency_and_options(
                     self.size,
                     self.private,
-                    self.ip_family,
+                    options,
                     progress.clone(),
                 )
                 .await
             } else {
                 self.route
-                    .measure_with_ip_family(
+                    .measure_with_options(
                         self.size,
                         self.private,
                         self.fallback,
-                        self.ip_family,
+                        options,
                         progress.clone(),
                     )
                     .await
@@ -147,6 +177,10 @@ pub struct ProbeGrant {
     samples: u8,
     ip_family: IpFamily,
     policy: ProbePolicy,
+    transport: TransportConfig,
+    events: Option<EventSink>,
+    run_id: Option<String>,
+    privacy: bool,
     deadline: Instant,
 }
 
@@ -179,8 +213,31 @@ impl ProbeGrant {
             samples,
             ip_family,
             policy,
+            transport: TransportConfig::default(),
+            events: None,
+            run_id: None,
+            privacy: false,
             deadline: Instant::now() + duration,
         })
+    }
+
+    /// Configure explicit proxy and/or additive PEM root CA bundles.
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Attach a bounded `http_step` event sink and correlation run ID.
+    pub fn with_events(mut self, events: EventSink, run_id: String) -> Self {
+        self.events = Some(events);
+        self.run_id = Some(run_id);
+        self
+    }
+
+    /// Redact target hostnames in streamed `http_step` telemetry.
+    pub fn with_privacy(mut self, privacy: bool) -> Self {
+        self.privacy = privacy;
+        self
     }
 
     pub fn targets(&self) -> &[ProbeTarget] {
@@ -191,9 +248,17 @@ impl ProbeGrant {
         if self.deadline <= Instant::now() {
             return Err("Probe grant expired".into());
         }
+        let options = ProbeOptions {
+            ip_family: self.ip_family,
+            policy: self.policy,
+            transport: self.transport,
+            events: self.events,
+            run_id: self.run_id,
+            privacy: self.privacy,
+        };
         tokio::time::timeout_at(
             self.deadline.into(),
-            wirepulse_engine::run_probes(&self.targets, self.samples, self.ip_family, self.policy),
+            wirepulse_engine::run_probes_with_options(&self.targets, self.samples, options),
         )
         .await
         .map_err(|_| "Probe deadline expired".to_owned())

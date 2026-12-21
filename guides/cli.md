@@ -16,11 +16,13 @@ Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with n
 | `--config PATH` | Load a specific JSON configuration file (overrides `WIREPULSE_CONFIG`; fails if missing). |
 | `support-summary [--json]` | Print a redacted offline diagnostic block omitting IPs, ISP, location, edge, interface, VPN, exact timestamps, and file paths. |
 | `--cli`, `run` | Run one test. Use `--timeout-ms` (`1`–`120000` ms) and optional `--ndjson --stream` for live progress events. |
-| `probe [TARGETS...]` | Measure credential-free edge transport latency (DNS, cold `HEAD`, warm RTT, jitter) via `--preset ai\|dev`, `--set NAME`, or custom URLs. See [Endpoint Probes](probes.md). |
+| `probe [TARGETS...]` | Measure credential-free edge transport latency (DNS, TCP, TLS, HTTP header, warm RTT, jitter, and `--ndjson --stream` `http_step` events) via `--preset ai\|dev`, `--set NAME`, or custom URLs. See [Endpoint Probes](probes.md). |
+| `--proxy URL`, `--use-env-proxy` | Opt into an explicit `http://`/`https://` proxy or ambient `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` variables (strict `.no_proxy()` remains the default). Proxied runs are marked `proxied: true` and excluded from direct history baselines. |
+| `--ca-cert PATH`, `--use-env-ca` | Add up to 8 PEM root CA bundles (`4 MiB` each) or honor `SSL_CERT_FILE`/`CURL_CA_BUNDLE` additively. Certificate verification is never disabled. |
 | `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, `--max-loaded-delta` | Assert CI/SLA thresholds on one-shot runs or the latest matching history row. Exits `1` on breach. |
 | `--simple`, `--json`, `--ndjson`, `--csv` | Select one-shot output format, or export saved history when paired with `history` / `--history`. |
 | `--format pretty` | Human-readable one-shot report. Use `--format tui` to require dashboard mode. |
-| `--doctor`, `doctor` | Check SQLite storage and terminal support. Add `--offline` to skip Cloudflare's zero-byte reachability probe. |
+| `--doctor`, `doctor` | Check SQLite storage and terminal support. Add `--offline` to skip Cloudflare's zero-byte reachability probe, `--agent-env` to audit proxy env conflicts/`NO_PROXY` loopback coverage/CA bundles without outbound traffic, `--dual-stack` for local IPv4/IPv6/VPN inspection, and `--loopback-port PORT` for `127.0.0.1` vs `::1` listener parity. |
 | `--save` | Automatically save completed results (and dashboard preference changes) for this invocation only. |
 | `--no-save` | Block all history and preference writes, including manual saves, pruning, and `init`. Conflicts with `--save`. |
 | `init` | Create or open the SQLite database unless `--no-save` or `--dry-run` is set. Does not enable automatic saving. |

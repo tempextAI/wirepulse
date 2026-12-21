@@ -1722,12 +1722,22 @@ name = "wirepulse-engine"
 version = "1.0.0"
 dependencies = [
  "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "if-addrs",
+ "jiff",
  "reqwest",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

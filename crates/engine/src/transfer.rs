@@ -1,6 +1,8 @@
 use crate::{
     Diagnostics, Error, IpFamily, LoadedLatency, Progress,
+    events::EventEmitter,
     loaded::{Position, Probes},
+    transport::ValidatedTransport,
 };
 use reqwest::{Body, RequestBuilder, Response, StatusCode, header};
 use std::time::{Duration, Instant};
@@ -88,12 +90,30 @@ pub(super) struct Transfers {
 impl Transfers {
     #[cfg(test)]
     pub fn with_probes(origin: &str) -> Self {
-        Self::with_probes_for(origin, IpFamily::Auto)
+        Self::with_probes_for_transport(
+            origin,
+            IpFamily::Auto,
+            &ValidatedTransport::default(),
+            None,
+            EventEmitter::new(None, None, true, false),
+        )
     }
 
-    pub fn with_probes_for(origin: &str, ip_family: IpFamily) -> Self {
+    pub fn with_probes_for_transport(
+        origin: &str,
+        ip_family: IpFamily,
+        transport: &ValidatedTransport,
+        effective_proxy: Option<&str>,
+        events: EventEmitter,
+    ) -> Self {
         Self {
-            probes: Some(Probes::new_with_family(origin, ip_family)),
+            probes: Some(Probes::new_with_transport(
+                origin,
+                ip_family,
+                transport,
+                effective_proxy,
+                events,
+            )),
             diagnostics: Diagnostics {
                 loaded: Some(LoadedLatency::default()),
                 ..Diagnostics::default()

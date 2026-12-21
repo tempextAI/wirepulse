@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::error::Error;
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
@@ -287,10 +288,15 @@ fn probe_offline_dry_run_ssrf_and_loopback_behavior() -> TestResult {
             let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
             let mut buf = [0_u8; 1024];
             let mut req_buf = Vec::new();
-            loop {
+            const MAX_TEST_REQUESTS: usize = 32;
+            const MAX_HEADER_CHUNKS: usize = 32;
+            for _ in 0..MAX_TEST_REQUESTS {
                 req_buf.clear();
                 let mut eof = false;
-                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 4096 {
+                for _ in 0..MAX_HEADER_CHUNKS {
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 4096 {
+                        break;
+                    }
                     match sock.read(&mut buf) {
                         Ok(n) if n > 0 => req_buf.extend_from_slice(buf.get(..n).unwrap_or(&[])),
                         _ => {
@@ -399,6 +405,296 @@ fn probe_offline_dry_run_ssrf_and_loopback_behavior() -> TestResult {
     assert_eq!(parse_json(&fail_sla)?["assertions"]["passed"], false);
 
     assert!(!db_dir.exists());
+    let _ = server.join();
+    Ok(())
+}
+
+#[test]
+fn doctor_agent_env_dual_stack_and_loopback_port_parity() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    let missing_ca = home.path().join("missing-ca.pem");
+
+    // 1. Offline doctor --agent-env --dual-stack detects proxy conflicts, missing NO_PROXY loopback, and bad CA.
+    let bad = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("HTTPS_PROXY", "http://user:topsecret@198.51.100.1:8080")
+        .env("https_proxy", "http://127.0.0.1:9999")
+        .env("NO_PROXY", "localhost")
+        .env("SSL_CERT_FILE", &missing_ca)
+        .args(["doctor", "--offline", "--agent-env", "--dual-stack"])
+        .output()?;
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_stdout = String::from_utf8(bad.stdout)?;
+    assert!(!bad_stdout.contains("topsecret"));
+    assert!(!bad_stdout.contains("198.51.100.1"));
+    let bad_json: Value = serde_json::from_str(&bad_stdout)?;
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["network"], "skipped");
+    assert_eq!(bad_json["proxy_env_present"], true);
+    assert_eq!(bad_json["agent_env"]["proxy_env_present"], true);
+    assert_eq!(
+        bad_json["agent_env"]["proxy_case_conflicts"][0]["upper_var"],
+        "HTTPS_PROXY"
+    );
+    assert_eq!(
+        bad_json["agent_env"]["no_proxy_missing_loopback"],
+        serde_json::json!(["127.0.0.1", "::1"])
+    );
+    assert_eq!(
+        bad_json["agent_env"]["ca_bundle_checks"][0]["status"],
+        "missing"
+    );
+    assert!(bad_json["dual_stack"].is_object());
+
+    // 2. Clean offline doctor --agent-env --dual-stack succeeds with exit 0.
+    let clean = run(
+        home.path(),
+        &["doctor", "--offline", "--agent-env", "--dual-stack"],
+    )?;
+    assert!(clean.status.success());
+    let clean_json: Value = serde_json::from_slice(&clean.stdout)?;
+    assert_eq!(clean_json["ok"], true);
+    assert_eq!(clean_json["proxy_env_present"], false);
+    assert_eq!(clean_json["agent_env"]["issues"], serde_json::json!([]));
+
+    // 3. --offline refuses --loopback-port with exit code 3.
+    let denied = run(
+        home.path(),
+        &[
+            "doctor",
+            "--offline",
+            "--dual-stack",
+            "--loopback-port",
+            "11434",
+        ],
+    )?;
+    assert_eq!(denied.status.code(), Some(3));
+
+    // 4. --dry-run skips external Cloudflare check while verifying local loopback IPv4 vs IPv6 parity.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let port_str = port.to_string();
+    let parity = run(
+        home.path(),
+        &[
+            "doctor",
+            "--dry-run",
+            "--dual-stack",
+            "--loopback-port",
+            &port_str,
+        ],
+    )?;
+    assert!(parity.status.success());
+    let parity_json: Value = serde_json::from_slice(&parity.stdout)?;
+    assert_eq!(parity_json["network"], "skipped");
+    assert_eq!(
+        parity_json["dual_stack"]["loopback_checks"][0]["port"],
+        port
+    );
+    assert_eq!(
+        parity_json["dual_stack"]["loopback_checks"][0]["ipv4_reachable"],
+        true
+    );
+    assert_eq!(
+        parity_json["dual_stack"]["loopback_checks"][0]["ipv6_reachable"],
+        false
+    );
+    assert_eq!(
+        parity_json["dual_stack"]["loopback_checks"][0]["mismatch"],
+        true
+    );
+    drop(listener);
+    Ok(())
+}
+
+#[test]
+fn proxy_flags_redact_credentials_validate_conflicts_and_stream_probe_http_steps()
+-> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Write};
+
+    let home = tempfile::tempdir()?;
+
+    // 1. Proxy flag validation and conflict checks.
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "--offline",
+                "--dry-run",
+                "--proxy",
+                "http://127.0.0.1:8080",
+                "--use-env-proxy",
+                "run",
+            ],
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &["--offline", "--dry-run", "--agent-env", "run"]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "--offline",
+                "--dry-run",
+                "--proxy",
+                "socks5://127.0.0.1:1080",
+                "run"
+            ],
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    // --proxy is rejected with --history and --man (NB7).
+    assert_eq!(
+        run(
+            home.path(),
+            &["--offline", "--history", "--proxy", "http://127.0.0.1:8080"],
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    // --privacy --ca-cert <missing> never leaks filesystem paths in JSON error output (B4).
+    let secret_ca = home.path().join("private-secret-ca-path.pem");
+    let ca_err = run(
+        home.path(),
+        &[
+            "probe",
+            "https://127.0.0.1:9/",
+            "--allow-local",
+            "--privacy",
+            "--json",
+            "--ca-cert",
+            secret_ca.to_str().ok_or("ca path")?,
+        ],
+    )?;
+    assert_eq!(ca_err.status.code(), Some(1));
+    let ca_err_text = String::from_utf8(ca_err.stdout)?;
+    assert!(!ca_err_text.contains("private-secret-ca-path"));
+
+    // 2. --proxy redacts credentials in dry-run and config show.
+    let dry = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--proxy",
+            "http://alice:supersecret@127.0.0.1:8080",
+            "run",
+        ],
+    )?;
+    assert!(dry.status.success());
+    let dry_text = String::from_utf8(dry.stdout)?;
+    assert!(!dry_text.contains("supersecret"));
+    assert!(!dry_text.contains("alice"));
+    let dry_json: Value = serde_json::from_str(&dry_text)?;
+    assert_eq!(dry_json["proxied"], true);
+    assert_eq!(dry_json["proxy"], "http://127.0.0.1:8080");
+
+    let cfg = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "--privacy",
+            "--proxy",
+            "http://alice:supersecret@127.0.0.1:8080",
+            "config",
+            "show",
+        ],
+    )?;
+    assert!(cfg.status.success());
+    let cfg_text = String::from_utf8(cfg.stdout)?;
+    assert!(!cfg_text.contains("supersecret"));
+    assert!(!cfg_text.contains("127.0.0.1:8080"));
+
+    // 3. probe --ndjson --stream emits http_step lines + final result with tcp_ms and http_header_ms.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut buf = [0_u8; 1024];
+            for _ in 0..3 {
+                let Ok(n) = sock.read(&mut buf) else { break };
+                if n == 0 {
+                    break;
+                }
+                let reply =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                if sock.write_all(reply).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let target = format!("http://127.0.0.1:{port}");
+    let streamed = run(
+        home.path(),
+        &[
+            "probe",
+            &target,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--count",
+            "2",
+            "--ipv4",
+            "--ndjson",
+            "--stream",
+        ],
+    )?;
+    assert!(
+        streamed.status.success(),
+        "streamed probe failed: {}",
+        String::from_utf8_lossy(&streamed.stderr)
+    );
+    let stdout = String::from_utf8(streamed.stdout)?;
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(
+        lines.len() >= 3,
+        "expected 2 http_step + 1 result lines, got {lines:?}"
+    );
+    let steps: Vec<&Value> = lines.iter().filter(|v| v["event"] == "http_step").collect();
+    assert_eq!(steps.len(), 2);
+    let final_res = lines.last().ok_or("missing final result line")?;
+    assert_eq!(final_res["event"], "result");
+    let run_id = final_res["run_id"].as_str().ok_or("missing run_id")?;
+    assert!(steps.iter().all(|s| s["run_id"] == run_id
+        && s["phase"] == "probe"
+        && s["http_status"] == 200
+        && s["proxied"] == false
+        && s["ts_utc"].as_str().is_some_and(|t| t.ends_with('Z'))));
+    assert!(final_res["results"][0]["tcp_ms"].is_number());
+    assert!(final_res["results"][0]["http_header_ms"].is_number());
+    assert!(
+        final_res["started_at_utc"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
+    assert!(
+        final_res["finished_at_utc"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
+
     let _ = server.join();
     Ok(())
 }

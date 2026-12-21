@@ -14,6 +14,7 @@ pub struct SupportSummary {
     pub os: &'static str,
     pub arch: &'static str,
     pub sqlite: &'static str,
+    pub proxy_env_present: bool,
     pub saved_runs: usize,
     pub latest: Option<LatestSummary>,
 }
@@ -29,6 +30,7 @@ pub struct LatestSummary {
     pub download_ms: Option<f64>,
     pub upload_ms: Option<f64>,
     pub retry: Option<bool>,
+    pub proxied: Option<bool>,
     pub echo_bytes: Option<u64>,
     pub loaded_down_ms: Option<f64>,
     pub loaded_down_samples: Option<u32>,
@@ -87,6 +89,7 @@ pub fn build(settings: &Settings) -> SupportSummary {
                         download_ms: diag.and_then(|d| finite(d.download_ms)),
                         upload_ms: diag.and_then(|d| finite(d.upload_ms)),
                         retry: diag.map(|d| d.retry),
+                        proxied: diag.map(|d| d.proxied),
                         echo_bytes: diag.map(|d| d.echo_bytes),
                         loaded_down_ms: loaded.and_then(|l| l.download_ms.and_then(finite)),
                         loaded_down_samples: loaded.map(|l| l.download_samples),
@@ -106,6 +109,7 @@ pub fn build(settings: &Settings) -> SupportSummary {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         sqlite,
+        proxy_env_present: wirepulse_core::proxy_env_present(),
         saved_runs,
         latest,
     }
@@ -125,6 +129,7 @@ impl SupportSummary {
                 "download_ms": r.download_ms,
                 "upload_ms": r.upload_ms,
                 "retry": r.retry,
+                "proxied": r.proxied,
                 "echo_bytes": r.echo_bytes,
                 "loaded_down_ms": r.loaded_down_ms,
                 "loaded_down_samples": r.loaded_down_samples,
@@ -139,6 +144,7 @@ impl SupportSummary {
             "os": self.os,
             "arch": self.arch,
             "sqlite": self.sqlite,
+            "proxy_env_present": self.proxy_env_present,
             "saved_runs": self.saved_runs,
             "latest": latest,
         })
@@ -257,6 +263,7 @@ mod tests {
                     download_samples: 5,
                     upload_samples: 4,
                 }),
+                ..Diagnostics::default()
             }),
         });
         run.tested_at = "2026-12-18 19:42".into();

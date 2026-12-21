@@ -4,11 +4,22 @@
 //! RTT, and inter-sample jitter. Never sends auth headers, follows redirects,
 //! reads response bodies, or measures model inference speed.
 
-use crate::{IpFamily, client_for};
+use crate::{
+    IpFamily, classify_reqwest_error as classify_engine_reqwest_error, client_for_transport_proxy,
+    events::{ErrorClass, EventEmitter, EventSink, StepRecord, now_utc_rfc3339_ms},
+    transport::{TransportConfig, ValidatedTransport},
+};
+use http::{Method, Request, Version as HttpVersion, header};
+use http_body_util::Empty;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 pub const MAX_PROBE_TARGETS: usize = 16;
 pub const MAX_PROBE_SAMPLES: u8 = 10;
@@ -342,6 +353,7 @@ pub enum ProbeErrorClass {
     SsrfBlocked,
     Connect,
     Tls,
+    Proxy,
     Timeout,
     Transport,
 }
@@ -353,8 +365,21 @@ impl ProbeErrorClass {
             Self::SsrfBlocked => "ssrf_blocked",
             Self::Connect => "connect",
             Self::Tls => "tls",
+            Self::Proxy => "proxy",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
+        }
+    }
+
+    pub const fn to_error_class(self) -> ErrorClass {
+        match self {
+            Self::Dns => ErrorClass::Dns,
+            Self::SsrfBlocked => ErrorClass::SsrfBlocked,
+            Self::Connect => ErrorClass::Connect,
+            Self::Tls => ErrorClass::Tls,
+            Self::Proxy => ErrorClass::Proxy,
+            Self::Timeout => ErrorClass::Timeout,
+            Self::Transport => ErrorClass::Transport,
         }
     }
 }
@@ -371,6 +396,12 @@ pub struct ProbeOutcome {
     pub ip_family: Option<String>,
     pub http_version: Option<String>,
     pub dns_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_header_ms: Option<f64>,
     pub cold_ms: Option<f64>,
     pub warm_median_ms: Option<f64>,
     pub median_ms: Option<f64>,
@@ -397,6 +428,8 @@ impl ProbeOutcome {
     fn failed(
         target: &ProbeTarget,
         dns_ms: Option<f64>,
+        tcp_ms: Option<f64>,
+        tls_ms: Option<f64>,
         resolved: Option<IpAddr>,
         class: ProbeErrorClass,
         msg: impl Into<String>,
@@ -415,6 +448,9 @@ impl ProbeOutcome {
             }),
             http_version: None,
             dns_ms,
+            tcp_ms,
+            tls_ms,
+            http_header_ms: None,
             cold_ms: None,
             warm_median_ms: None,
             median_ms: None,
@@ -432,6 +468,10 @@ pub struct ProbeReport {
     pub measures_inference: bool,
     pub ip_family: IpFamily,
     pub samples_per_target: u8,
+    pub started_at_utc: String,
+    pub finished_at_utc: String,
+    pub proxied: bool,
+    pub proxy_env_present: bool,
     pub results: Vec<ProbeOutcome>,
 }
 
@@ -478,32 +518,36 @@ fn mean_jitter(samples: &[f64]) -> Option<f64> {
     }
 }
 
-fn version_label(version: reqwest::Version) -> &'static str {
+fn version_label(version: HttpVersion) -> &'static str {
     match version {
-        reqwest::Version::HTTP_10 => "HTTP/1.0",
-        reqwest::Version::HTTP_11 => "HTTP/1.1",
-        reqwest::Version::HTTP_2 => "HTTP/2",
-        reqwest::Version::HTTP_3 => "HTTP/3",
+        HttpVersion::HTTP_10 => "HTTP/1.0",
+        HttpVersion::HTTP_11 => "HTTP/1.1",
+        HttpVersion::HTTP_2 => "HTTP/2",
+        HttpVersion::HTTP_3 => "HTTP/3",
         _ => "HTTP",
     }
 }
 
-fn classify_reqwest_error(err: &reqwest::Error) -> (ProbeErrorClass, &'static str) {
-    if err.is_timeout() {
-        return (ProbeErrorClass::Timeout, "Probe timed out");
+fn probe_error_from_engine(err: &crate::Error) -> (ProbeErrorClass, &'static str) {
+    match err {
+        crate::Error::Timeout => (ProbeErrorClass::Timeout, "Probe timed out"),
+        crate::Error::Tls | crate::Error::InvalidCaCert(_) => {
+            (ProbeErrorClass::Tls, "TLS handshake failed")
+        }
+        crate::Error::Proxy | crate::Error::InvalidProxy(_) => {
+            (ProbeErrorClass::Proxy, "Proxy connection failed")
+        }
+        crate::Error::Connect => (ProbeErrorClass::Connect, "Cannot connect to target"),
+        _ => (ProbeErrorClass::Transport, "Transport error during probe"),
     }
-    let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("tls")
-        || msg.contains("certificate")
-        || msg.contains("handshake")
-        || msg.contains("ssl")
-    {
-        return (ProbeErrorClass::Tls, "TLS handshake failed");
-    }
-    if err.is_connect() {
-        return (ProbeErrorClass::Connect, "Cannot connect to target");
-    }
-    (ProbeErrorClass::Transport, "Transport error during probe")
+}
+
+fn classify_probe_reqwest_error(
+    err: &reqwest::Error,
+    proxied: bool,
+) -> (ProbeErrorClass, &'static str) {
+    let engine_err = classify_engine_reqwest_error(err, proxied);
+    probe_error_from_engine(&engine_err)
 }
 
 async fn resolve_pinned(
@@ -593,91 +637,454 @@ async fn resolve_pinned(
     }
 }
 
-/// Fail-closed DNS resolver that serves only the validated pinned socket
-/// address for the expected hostname and rejects all other lookups.
-struct PinnedResolver {
-    host: String,
-    addr: SocketAddr,
+fn request_path(target: &ProbeTarget) -> String {
+    reqwest::Url::parse(&target.url)
+        .ok()
+        .map(|u| {
+            let p = u.path();
+            if p.is_empty() {
+                "/".to_owned()
+            } else {
+                p.to_owned()
+            }
+        })
+        .unwrap_or_else(|| "/".to_owned())
 }
 
-impl reqwest::dns::Resolve for PinnedResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let expected = self.host.clone();
-        let addr = self.addr;
-        Box::pin(async move {
-            if name.as_str().eq_ignore_ascii_case(&expected) {
-                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(addr));
-                Ok(addrs)
-            } else {
-                Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "DNS lookup outside pinned target host",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>)
+fn host_header_value(target: &ProbeTarget) -> String {
+    let default_port = if target.https { 443 } else { 80 };
+    let bracketed = if target.host.contains(':') {
+        format!("[{}]", target.host)
+    } else {
+        target.host.clone()
+    };
+    if target.port == default_port {
+        bracketed
+    } else {
+        format!("{bracketed}:{}", target.port)
+    }
+}
+
+struct DirectConn {
+    sender: http1::SendRequest<Empty<&'static [u8]>>,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DirectConn {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+struct DialTimings {
+    conn: DirectConn,
+    tcp_ms_raw: f64,
+    tls_ms_raw: Option<f64>,
+}
+
+struct DialFailure {
+    tcp_ms: Option<f64>,
+    tls_ms: Option<f64>,
+    class: ProbeErrorClass,
+    msg: &'static str,
+}
+
+async fn dial_direct_http1(
+    target: &ProbeTarget,
+    pinned: SocketAddr,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+) -> Result<DialTimings, DialFailure> {
+    let tcp_start = Instant::now();
+    let tcp = match tokio::time::timeout(SAMPLE_TIMEOUT, TcpStream::connect(pinned)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => {
+            return Err(DialFailure {
+                tcp_ms: None,
+                tls_ms: None,
+                class: ProbeErrorClass::Connect,
+                msg: "Cannot connect to target",
+            });
+        }
+        Err(_) => {
+            return Err(DialFailure {
+                tcp_ms: None,
+                tls_ms: None,
+                class: ProbeErrorClass::Timeout,
+                msg: "TCP connect timed out",
+            });
+        }
+    };
+    drop(tcp.set_nodelay(true));
+    let tcp_ms_raw = tcp_start.elapsed().as_secs_f64() * 1000.0;
+
+    if target.https {
+        let Some(cfg) = tls_config else {
+            return Err(DialFailure {
+                tcp_ms: Some(round1(tcp_ms_raw)),
+                tls_ms: None,
+                class: ProbeErrorClass::Tls,
+                msg: "TLS configuration unavailable",
+            });
+        };
+        let server_name = ServerName::try_from(target.host.clone()).map_err(|_| DialFailure {
+            tcp_ms: Some(round1(tcp_ms_raw)),
+            tls_ms: None,
+            class: ProbeErrorClass::Tls,
+            msg: "Invalid TLS server name",
+        })?;
+        let tls_start = Instant::now();
+        let tls_stream = match tokio::time::timeout(
+            SAMPLE_TIMEOUT,
+            TlsConnector::from(cfg).connect(server_name, tcp),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) => {
+                return Err(DialFailure {
+                    tcp_ms: Some(round1(tcp_ms_raw)),
+                    tls_ms: None,
+                    class: ProbeErrorClass::Tls,
+                    msg: "TLS handshake failed",
+                });
             }
+            Err(_) => {
+                return Err(DialFailure {
+                    tcp_ms: Some(round1(tcp_ms_raw)),
+                    tls_ms: None,
+                    class: ProbeErrorClass::Timeout,
+                    msg: "TLS handshake timed out",
+                });
+            }
+        };
+        let tls_ms_raw = tls_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (sender, conn) =
+            match tokio::time::timeout(SAMPLE_TIMEOUT, http1::handshake(TokioIo::new(tls_stream)))
+                .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(_)) => {
+                    return Err(DialFailure {
+                        tcp_ms: Some(round1(tcp_ms_raw)),
+                        tls_ms: Some(round1(tls_ms_raw)),
+                        class: ProbeErrorClass::Transport,
+                        msg: "HTTP connection setup failed",
+                    });
+                }
+                Err(_) => {
+                    return Err(DialFailure {
+                        tcp_ms: Some(round1(tcp_ms_raw)),
+                        tls_ms: Some(round1(tls_ms_raw)),
+                        class: ProbeErrorClass::Timeout,
+                        msg: "HTTP connection setup timed out",
+                    });
+                }
+            };
+        let driver = tokio::spawn(async move {
+            drop(conn.await);
+        });
+        Ok(DialTimings {
+            conn: DirectConn { sender, driver },
+            tcp_ms_raw,
+            tls_ms_raw: Some(tls_ms_raw),
+        })
+    } else {
+        let (sender, conn) =
+            match tokio::time::timeout(SAMPLE_TIMEOUT, http1::handshake(TokioIo::new(tcp))).await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(_)) => {
+                    return Err(DialFailure {
+                        tcp_ms: Some(round1(tcp_ms_raw)),
+                        tls_ms: None,
+                        class: ProbeErrorClass::Transport,
+                        msg: "HTTP connection setup failed",
+                    });
+                }
+                Err(_) => {
+                    return Err(DialFailure {
+                        tcp_ms: Some(round1(tcp_ms_raw)),
+                        tls_ms: None,
+                        class: ProbeErrorClass::Timeout,
+                        msg: "HTTP connection setup timed out",
+                    });
+                }
+            };
+        let driver = tokio::spawn(async move {
+            drop(conn.await);
+        });
+        Ok(DialTimings {
+            conn: DirectConn { sender, driver },
+            tcp_ms_raw,
+            tls_ms_raw: None,
         })
     }
 }
 
-async fn probe_one(
+async fn send_head_once(
+    sender: &mut http1::SendRequest<Empty<&'static [u8]>>,
+    target: &ProbeTarget,
+) -> Result<(u16, &'static str, f64), (ProbeErrorClass, &'static str)> {
+    let req = Request::builder()
+        .method(Method::HEAD)
+        .uri(request_path(target))
+        .header(header::HOST, host_header_value(target))
+        .header(
+            header::USER_AGENT,
+            concat!("wirepulse/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ACCEPT_ENCODING, "identity")
+        .body(Empty::new())
+        .map_err(|_| (ProbeErrorClass::Transport, "Failed to build HEAD request"))?;
+
+    let start = Instant::now();
+    let resp = match tokio::time::timeout(SAMPLE_TIMEOUT, sender.send_request(req)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => return Err((ProbeErrorClass::Transport, "Transport error during probe")),
+        Err(_) => return Err((ProbeErrorClass::Timeout, "Probe timed out")),
+    };
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let status = resp.status().as_u16();
+    let version = version_label(resp.version());
+    drop(resp);
+    Ok((status, version, elapsed_ms))
+}
+
+async fn probe_direct(
     target: &ProbeTarget,
     samples: u8,
     ip_family: IpFamily,
     policy: ProbePolicy,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    events: &EventEmitter,
 ) -> ProbeOutcome {
     let (pinned, dns_ms) = match resolve_pinned(target, ip_family, policy).await {
         Ok(pair) => pair,
-        Err((dns, class, msg)) => return ProbeOutcome::failed(target, dns, None, class, msg),
+        Err((dns, class, msg)) => {
+            events.emit(StepRecord {
+                phase: "probe",
+                method: "HEAD",
+                host: &target.host,
+                http_status: None,
+                bytes: 0,
+                duration: Duration::from_secs_f64(dns.unwrap_or(0.0) / 1000.0),
+                error_class: Some(class.to_error_class()),
+            });
+            return ProbeOutcome::failed(target, dns, None, None, None, class, msg);
+        }
     };
 
-    let builder = client_for(ip_family).dns_resolver(Arc::new(PinnedResolver {
-        host: target.host.clone(),
-        addr: pinned,
-    }));
-    let client = match builder.build() {
-        Ok(c) => c,
-        Err(_) => {
+    let first_start = Instant::now();
+    let mut active = match dial_direct_http1(target, pinned, tls_config.clone()).await {
+        Ok(dialed) => dialed,
+        Err(fail) => {
+            events.emit(StepRecord {
+                phase: "probe",
+                method: "HEAD",
+                host: &target.host,
+                http_status: None,
+                bytes: 0,
+                duration: first_start.elapsed(),
+                error_class: Some(fail.class.to_error_class()),
+            });
             return ProbeOutcome::failed(
                 target,
                 dns_ms,
+                fail.tcp_ms,
+                fail.tls_ms,
                 Some(pinned.ip()),
-                ProbeErrorClass::Transport,
-                "Failed to construct HTTP client",
+                fail.class,
+                fail.msg,
             );
         }
     };
 
-    let mut all_ms: Vec<f64> = Vec::with_capacity(usize::from(samples));
-    let mut http_status: Option<u16> = None;
-    let mut http_version: Option<&'static str> = None;
+    let tcp_ms = Some(round1(active.tcp_ms_raw));
+    let tls_ms = active.tls_ms_raw.map(round1);
 
-    for _ in 0..samples {
-        let start = Instant::now();
-        match client
-            .head(&target.url)
-            .timeout(SAMPLE_TIMEOUT)
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-                http_status = Some(resp.status().as_u16());
-                http_version = Some(version_label(resp.version()));
-                // Drop immediately without reading any response body.
-                drop(resp);
-                all_ms.push(elapsed);
+    let (first_status, first_version, header_ms_raw) =
+        match send_head_once(&mut active.conn.sender, target).await {
+            Ok(triple) => triple,
+            Err((class, msg)) => {
+                events.emit(StepRecord {
+                    phase: "probe",
+                    method: "HEAD",
+                    host: &target.host,
+                    http_status: None,
+                    bytes: 0,
+                    duration: first_start.elapsed(),
+                    error_class: Some(class.to_error_class()),
+                });
+                return ProbeOutcome::failed(
+                    target,
+                    dns_ms,
+                    tcp_ms,
+                    tls_ms,
+                    Some(pinned.ip()),
+                    class,
+                    msg,
+                );
             }
-            Err(err) => {
-                if all_ms.is_empty() {
-                    let (class, msg) = classify_reqwest_error(&err);
-                    return ProbeOutcome::failed(target, dns_ms, Some(pinned.ip()), class, msg);
+        };
+
+    let cold_raw = active.tcp_ms_raw + active.tls_ms_raw.unwrap_or(0.0) + header_ms_raw;
+    events.emit(StepRecord {
+        phase: "probe",
+        method: "HEAD",
+        host: &target.host,
+        http_status: Some(first_status),
+        bytes: 0,
+        duration: Duration::from_secs_f64(cold_raw / 1000.0),
+        error_class: None,
+    });
+
+    let mut all_ms: Vec<f64> = Vec::with_capacity(usize::from(samples));
+    all_ms.push(cold_raw);
+    let mut http_status = Some(first_status);
+    let mut http_version = Some(first_version);
+    let mut conn = active.conn;
+
+    for _ in 1..samples {
+        let ready = tokio::time::timeout(SAMPLE_TIMEOUT, conn.sender.ready())
+            .await
+            .is_ok_and(|res| res.is_ok());
+        if !ready {
+            // Peer closed keep-alive socket; reconnect cleanly to the pinned IP.
+            let redial_start = Instant::now();
+            match dial_direct_http1(target, pinned, tls_config.clone()).await {
+                Ok(dialed) => {
+                    conn = dialed.conn;
+                    match send_head_once(&mut conn.sender, target).await {
+                        Ok((status, version, hdr_ms)) => {
+                            let sample_ms =
+                                dialed.tcp_ms_raw + dialed.tls_ms_raw.unwrap_or(0.0) + hdr_ms;
+                            http_status = Some(status);
+                            http_version = Some(version);
+                            events.emit(StepRecord {
+                                phase: "probe",
+                                method: "HEAD",
+                                host: &target.host,
+                                http_status: Some(status),
+                                bytes: 0,
+                                duration: Duration::from_secs_f64(sample_ms / 1000.0),
+                                error_class: None,
+                            });
+                            all_ms.push(sample_ms);
+                        }
+                        Err((class, _)) => {
+                            events.emit(StepRecord {
+                                phase: "probe",
+                                method: "HEAD",
+                                host: &target.host,
+                                http_status: None,
+                                bytes: 0,
+                                duration: redial_start.elapsed(),
+                                error_class: Some(class.to_error_class()),
+                            });
+                            break;
+                        }
+                    }
                 }
+                Err(fail) => {
+                    events.emit(StepRecord {
+                        phase: "probe",
+                        method: "HEAD",
+                        host: &target.host,
+                        http_status: None,
+                        bytes: 0,
+                        duration: redial_start.elapsed(),
+                        error_class: Some(fail.class.to_error_class()),
+                    });
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let warm_start = Instant::now();
+        match send_head_once(&mut conn.sender, target).await {
+            Ok((status, version, warm_ms)) => {
+                http_status = Some(status);
+                http_version = Some(version);
+                events.emit(StepRecord {
+                    phase: "probe",
+                    method: "HEAD",
+                    host: &target.host,
+                    http_status: Some(status),
+                    bytes: 0,
+                    duration: Duration::from_secs_f64(warm_ms / 1000.0),
+                    error_class: None,
+                });
+                all_ms.push(warm_ms);
+            }
+            Err((ProbeErrorClass::Transport, _)) => {
+                // Handle keep-alive close race after ready() by reconnecting once to pinned IP.
+                match dial_direct_http1(target, pinned, tls_config.clone()).await {
+                    Ok(dialed) => {
+                        conn = dialed.conn;
+                        match send_head_once(&mut conn.sender, target).await {
+                            Ok((status, version, hdr_ms)) => {
+                                let sample_ms =
+                                    dialed.tcp_ms_raw + dialed.tls_ms_raw.unwrap_or(0.0) + hdr_ms;
+                                http_status = Some(status);
+                                http_version = Some(version);
+                                events.emit(StepRecord {
+                                    phase: "probe",
+                                    method: "HEAD",
+                                    host: &target.host,
+                                    http_status: Some(status),
+                                    bytes: 0,
+                                    duration: Duration::from_secs_f64(sample_ms / 1000.0),
+                                    error_class: None,
+                                });
+                                all_ms.push(sample_ms);
+                            }
+                            Err((class, _)) => {
+                                events.emit(StepRecord {
+                                    phase: "probe",
+                                    method: "HEAD",
+                                    host: &target.host,
+                                    http_status: None,
+                                    bytes: 0,
+                                    duration: warm_start.elapsed(),
+                                    error_class: Some(class.to_error_class()),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    Err(fail) => {
+                        events.emit(StepRecord {
+                            phase: "probe",
+                            method: "HEAD",
+                            host: &target.host,
+                            http_status: None,
+                            bytes: 0,
+                            duration: warm_start.elapsed(),
+                            error_class: Some(fail.class.to_error_class()),
+                        });
+                        break;
+                    }
+                }
+            }
+            Err((class, _)) => {
+                events.emit(StepRecord {
+                    phase: "probe",
+                    method: "HEAD",
+                    host: &target.host,
+                    http_status: None,
+                    bytes: 0,
+                    duration: warm_start.elapsed(),
+                    error_class: Some(class.to_error_class()),
+                });
                 break;
             }
         }
     }
 
-    let cold_ms = all_ms.first().copied().map(round1);
+    let cold_ms = Some(round1(cold_raw));
+    let http_header_ms = Some(round1(header_ms_raw));
     let warm_slice = all_ms.get(1..).unwrap_or(&[]);
     let warm_median_ms = probe_median(warm_slice);
     let median_ms = probe_median(&all_ms);
@@ -698,6 +1105,9 @@ async fn probe_one(
         }),
         http_version: http_version.map(ToOwned::to_owned),
         dns_ms,
+        tcp_ms,
+        tls_ms,
+        http_header_ms,
         cold_ms,
         warm_median_ms,
         median_ms,
@@ -708,6 +1118,157 @@ async fn probe_one(
     }
 }
 
+async fn probe_proxied(
+    target: &ProbeTarget,
+    samples: u8,
+    ip_family: IpFamily,
+    transport: &ValidatedTransport,
+    proxy_url: &str,
+    events: &EventEmitter,
+) -> ProbeOutcome {
+    let client =
+        match client_for_transport_proxy(ip_family, transport, Some(proxy_url)).and_then(|b| {
+            b.build()
+                .map_err(|e| classify_engine_reqwest_error(&e, true))
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                let (class, _) = probe_error_from_engine(&err);
+                events.emit(StepRecord {
+                    phase: "probe",
+                    method: "HEAD",
+                    host: &target.host,
+                    http_status: None,
+                    bytes: 0,
+                    duration: Duration::ZERO,
+                    error_class: Some(err.class()),
+                });
+                return ProbeOutcome::failed(
+                    target,
+                    None,
+                    None,
+                    None,
+                    None,
+                    class,
+                    err.to_string(),
+                );
+            }
+        };
+
+    let mut all_ms: Vec<f64> = Vec::with_capacity(usize::from(samples));
+    let mut http_status: Option<u16> = None;
+    let mut http_version: Option<&'static str> = None;
+
+    for _ in 0..samples {
+        let start = Instant::now();
+        match client
+            .head(&target.url)
+            .timeout(SAMPLE_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let elapsed = start.elapsed();
+                let status = resp.status().as_u16();
+                if status == 407 {
+                    drop(resp);
+                    events.emit(StepRecord {
+                        phase: "probe",
+                        method: "HEAD",
+                        host: &target.host,
+                        http_status: Some(status),
+                        bytes: 0,
+                        duration: elapsed,
+                        error_class: Some(ErrorClass::Proxy),
+                    });
+                    if all_ms.is_empty() {
+                        return ProbeOutcome::failed(
+                            target,
+                            None,
+                            None,
+                            None,
+                            None,
+                            ProbeErrorClass::Proxy,
+                            "Proxy authentication required (HTTP 407)",
+                        );
+                    }
+                    break;
+                }
+                http_status = Some(status);
+                http_version = Some(version_label(resp.version()));
+                drop(resp);
+                events.emit(StepRecord {
+                    phase: "probe",
+                    method: "HEAD",
+                    host: &target.host,
+                    http_status: Some(status),
+                    bytes: 0,
+                    duration: elapsed,
+                    error_class: None,
+                });
+                all_ms.push(elapsed.as_secs_f64() * 1000.0);
+            }
+            Err(err) => {
+                let (class, msg) = classify_probe_reqwest_error(&err, true);
+                events.emit(StepRecord {
+                    phase: "probe",
+                    method: "HEAD",
+                    host: &target.host,
+                    http_status: None,
+                    bytes: 0,
+                    duration: start.elapsed(),
+                    error_class: Some(class.to_error_class()),
+                });
+                if all_ms.is_empty() {
+                    return ProbeOutcome::failed(target, None, None, None, None, class, msg);
+                }
+                break;
+            }
+        }
+    }
+
+    let cold_ms = all_ms.first().copied().map(round1);
+    let warm_slice = all_ms.get(1..).unwrap_or(&[]);
+    let warm_median_ms = probe_median(warm_slice);
+    let median_ms = probe_median(&all_ms);
+    let jitter_ms = mean_jitter(warm_slice);
+    let completed = u8::try_from(all_ms.len()).unwrap_or(samples);
+
+    ProbeOutcome {
+        label: target.label.clone(),
+        target: target.url.clone(),
+        host: target.host.clone(),
+        transport_ok: true,
+        http_status,
+        status_class: http_status.map(StatusClass::from_status),
+        resolved_ip: None,
+        ip_family: None,
+        http_version: http_version.map(ToOwned::to_owned),
+        dns_ms: None,
+        tcp_ms: None,
+        tls_ms: None,
+        http_header_ms: None,
+        cold_ms,
+        warm_median_ms,
+        median_ms,
+        jitter_ms,
+        samples: completed,
+        error_class: None,
+        error: None,
+    }
+}
+
+/// Bundled options for [`run_probes_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct ProbeOptions {
+    pub ip_family: IpFamily,
+    pub policy: ProbePolicy,
+    pub transport: TransportConfig,
+    pub events: Option<EventSink>,
+    pub run_id: Option<String>,
+    pub privacy: bool,
+}
+
 /// Run bounded sequential edge transport probes for the requested targets.
 pub async fn run_probes(
     targets: &[ProbeTarget],
@@ -715,16 +1276,148 @@ pub async fn run_probes(
     ip_family: IpFamily,
     policy: ProbePolicy,
 ) -> ProbeReport {
+    run_probes_with_options(
+        targets,
+        samples,
+        ProbeOptions {
+            ip_family,
+            policy,
+            ..ProbeOptions::default()
+        },
+    )
+    .await
+}
+
+/// Run bounded sequential edge transport probes with explicit transport
+/// (proxy / additive CA) and optional redacted `http_step` event streaming.
+pub async fn run_probes_with_options(
+    targets: &[ProbeTarget],
+    samples: u8,
+    options: ProbeOptions,
+) -> ProbeReport {
+    let env_snapshot: Vec<(String, String)> = std::env::vars().collect();
+    run_probes_with_options_and_env(targets, samples, options, &env_snapshot).await
+}
+
+pub(crate) async fn run_probes_with_options_and_env(
+    targets: &[ProbeTarget],
+    samples: u8,
+    options: ProbeOptions,
+    env_vars: &[(String, String)],
+) -> ProbeReport {
+    let ProbeOptions {
+        ip_family,
+        policy,
+        transport,
+        events,
+        run_id,
+        privacy,
+    } = options;
     let clamped_samples = samples.clamp(1, MAX_PROBE_SAMPLES);
+    let started_at_utc = now_utc_rfc3339_ms();
+    let ambient_proxy = crate::env_diag::proxy_env_present_in(env_vars);
+
+    let validated = match transport.validate_with_env(env_vars) {
+        Ok(v) => v,
+        Err(err) => {
+            let (class, _) = probe_error_from_engine(&err);
+            let results = targets
+                .iter()
+                .take(MAX_PROBE_TARGETS)
+                .map(|t| ProbeOutcome::failed(t, None, None, None, None, class, err.to_string()))
+                .collect();
+            return ProbeReport {
+                scope: "edge_transport_only".into(),
+                measures_inference: false,
+                ip_family,
+                samples_per_target: clamped_samples,
+                started_at_utc,
+                finished_at_utc: now_utc_rfc3339_ms(),
+                proxied: transport.is_proxied(),
+                proxy_env_present: ambient_proxy,
+                results,
+            };
+        }
+    };
+
+    let shared_run_id = run_id.unwrap_or_else(crate::events::new_run_id);
+    let direct_emitter =
+        EventEmitter::new(events.clone(), Some(shared_run_id.clone()), privacy, false);
+    let proxied_emitter = EventEmitter::new(events, Some(shared_run_id), privacy, true);
+
+    let mut tls_cfg: Option<Arc<rustls::ClientConfig>> = None;
+    let mut any_proxied = false;
     let mut results = Vec::with_capacity(targets.len().min(MAX_PROBE_TARGETS));
+
     for target in targets.iter().take(MAX_PROBE_TARGETS) {
-        results.push(probe_one(target, clamped_samples, ip_family, policy).await);
+        let effective_proxy = match validated.proxy_for_url(&target.url) {
+            Ok(opt) => opt,
+            Err(err) => {
+                let (class, _) = probe_error_from_engine(&err);
+                results.push(ProbeOutcome::failed(
+                    target,
+                    None,
+                    None,
+                    None,
+                    None,
+                    class,
+                    err.to_string(),
+                ));
+                continue;
+            }
+        };
+
+        let outcome = if let Some(proxy_url) = effective_proxy {
+            any_proxied = true;
+            probe_proxied(
+                target,
+                clamped_samples,
+                ip_family,
+                &validated,
+                &proxy_url,
+                &proxied_emitter,
+            )
+            .await
+        } else {
+            if target.https && tls_cfg.is_none() {
+                match validated.build_rustls_config() {
+                    Ok(cfg) => tls_cfg = Some(cfg),
+                    Err(err) => {
+                        results.push(ProbeOutcome::failed(
+                            target,
+                            None,
+                            None,
+                            None,
+                            None,
+                            ProbeErrorClass::Tls,
+                            err.to_string(),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            probe_direct(
+                target,
+                clamped_samples,
+                ip_family,
+                policy,
+                tls_cfg.clone(),
+                &direct_emitter,
+            )
+            .await
+        };
+        results.push(outcome);
     }
+
     ProbeReport {
         scope: "edge_transport_only".into(),
         measures_inference: false,
         ip_family,
         samples_per_target: clamped_samples,
+        started_at_utc,
+        finished_at_utc: now_utc_rfc3339_ms(),
+        proxied: any_proxied,
+        proxy_env_present: ambient_proxy,
         results,
     }
 }
@@ -971,6 +1664,478 @@ mod tests {
         assert!(refused.results.first().is_some_and(
             |r| !r.transport_ok && r.error_class == Some(ProbeErrorClass::Connect)
         ));
+        Ok(())
+    }
+
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![u8::try_from(len).unwrap_or(0)]
+        } else if len < 0x100 {
+            vec![0x81, u8::try_from(len).unwrap_or(0)]
+        } else {
+            vec![
+                0x82,
+                u8::try_from((len >> 8) & 0xff).unwrap_or(0),
+                u8::try_from(len & 0xff).unwrap_or(0),
+            ]
+        }
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(der_len(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(bytes.len() + 1);
+        body.push(0);
+        body.extend_from_slice(bytes);
+        der_tlv(0x03, &body)
+    }
+
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            let idx = |shift: u32| usize::try_from((n >> shift) & 0x3f).unwrap_or(0);
+            out.push(char::from(TABLE[idx(18)]));
+            out.push(char::from(TABLE[idx(12)]));
+            out.push(if chunk.len() > 1 {
+                char::from(TABLE[idx(6)])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(TABLE[idx(0)])
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    /// Mint an ephemeral Ed25519 Root CA and a CA-signed leaf certificate valid
+    /// for `127.0.0.1` and `localhost` strictly in memory for loopback TLS tests.
+    fn mint_loopback_ed25519_chain() -> Result<(Vec<u8>, Vec<u8>, String), String> {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "ca keygen failed")?;
+        let ca_key = Ed25519KeyPair::from_pkcs8(ca_pkcs8.as_ref()).map_err(|_| "ca parse key")?;
+        let leaf_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "leaf keygen failed")?;
+        let leaf_key =
+            Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).map_err(|_| "leaf parse key")?;
+
+        // OID 1.3.101.112 (Ed25519): 06 03 2b 65 70
+        let ed25519_alg = der_seq(&[der_tlv(0x06, &[0x2b, 0x65, 0x70])]);
+        let version = der_tlv(0xa0, &der_tlv(0x02, &[2]));
+        let validity = der_seq(&[
+            der_tlv(0x17, b"250101000000Z"),
+            der_tlv(0x17, b"350101000000Z"),
+        ]);
+        let dn = |cn: &[u8]| {
+            let atv = der_seq(&[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x0c, cn)]);
+            der_seq(&[der_tlv(0x31, &atv)])
+        };
+        let ca_name = dn(b"WirePulse Loopback Test CA");
+        let leaf_name = dn(b"localhost");
+
+        // 1. Root CA cert: BasicConstraints(cA=TRUE, critical) + KeyUsage(keyCertSign, critical).
+        let ca_spki = der_seq(&[
+            ed25519_alg.clone(),
+            der_bit_string(ca_key.public_key().as_ref()),
+        ]);
+        let ca_bc_val = der_seq(&[der_tlv(0x01, &[0xff])]);
+        let ca_bc = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1d, 0x13]),
+            der_tlv(0x01, &[0xff]),
+            der_tlv(0x04, &ca_bc_val),
+        ]);
+        let ca_ku_val = der_tlv(0x03, &[0x02, 0x04]); // bit 5 = keyCertSign
+        let ca_ku = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1d, 0x0f]),
+            der_tlv(0x01, &[0xff]),
+            der_tlv(0x04, &ca_ku_val),
+        ]);
+        let ca_exts = der_tlv(0xa3, &der_seq(&[ca_bc, ca_ku]));
+        let ca_tbs = der_seq(&[
+            version.clone(),
+            der_tlv(0x02, &[1]),
+            ed25519_alg.clone(),
+            ca_name.clone(),
+            validity.clone(),
+            ca_name.clone(),
+            ca_spki,
+            ca_exts,
+        ]);
+        let ca_sig = ca_key.sign(&ca_tbs);
+        let ca_der = der_seq(&[ca_tbs, ed25519_alg.clone(), der_bit_string(ca_sig.as_ref())]);
+
+        // 2. Leaf server cert: cA=FALSE, digitalSignature, serverAuth EKU, SAN(localhost, 127.0.0.1).
+        let leaf_spki = der_seq(&[
+            ed25519_alg.clone(),
+            der_bit_string(leaf_key.public_key().as_ref()),
+        ]);
+        let leaf_bc = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1d, 0x13]),
+            der_tlv(0x01, &[0xff]),
+            der_tlv(0x04, &der_seq(&[])),
+        ]);
+        let leaf_ku_val = der_tlv(0x03, &[0x07, 0x80]); // bit 0 = digitalSignature
+        let leaf_ku = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1d, 0x0f]),
+            der_tlv(0x01, &[0xff]),
+            der_tlv(0x04, &leaf_ku_val),
+        ]);
+        let leaf_eku_val = der_seq(&[der_tlv(
+            0x06,
+            &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01],
+        )]);
+        let leaf_eku = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1d, 0x25]),
+            der_tlv(0x04, &leaf_eku_val),
+        ]);
+        let san_val = der_seq(&[der_tlv(0x82, b"localhost"), der_tlv(0x87, &[127, 0, 0, 1])]);
+        let leaf_san = der_seq(&[der_tlv(0x06, &[0x55, 0x1d, 0x11]), der_tlv(0x04, &san_val)]);
+        let leaf_exts = der_tlv(0xa3, &der_seq(&[leaf_bc, leaf_ku, leaf_eku, leaf_san]));
+        let leaf_tbs = der_seq(&[
+            version,
+            der_tlv(0x02, &[2]),
+            ed25519_alg.clone(),
+            ca_name,
+            validity,
+            leaf_name,
+            leaf_spki,
+            leaf_exts,
+        ]);
+        let leaf_sig = ca_key.sign(&leaf_tbs);
+        let leaf_der = der_seq(&[leaf_tbs, ed25519_alg, der_bit_string(leaf_sig.as_ref())]);
+
+        let b64 = encode_b64(&ca_der);
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                pem.push_str(line);
+                pem.push('\n');
+            }
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        Ok((leaf_der, leaf_pkcs8.as_ref().to_vec(), pem))
+    }
+
+    #[tokio::test]
+    async fn loopback_https_probe_splits_tcp_tls_header_phases_and_honors_additive_ca()
+    -> Result<(), String> {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let (cert_der, key_der, ca_pem) = mint_loopback_ed25519_chain()?;
+        #[allow(deprecated)]
+        let server_provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(server_provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .map_err(|e| e.to_string())?;
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let server = tokio::spawn(async move {
+            const MAX_SERVER_ACCEPTS: usize = 4;
+            const MAX_SERVER_READS: usize = 16;
+            for _ in 0..MAX_SERVER_ACCEPTS {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    continue;
+                };
+                let mut buf = [0_u8; 1024];
+                for _ in 0..MAX_SERVER_READS {
+                    let n = match tls.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => break,
+                    };
+                    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    if !req.starts_with("HEAD ") {
+                        break;
+                    }
+                    let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                    if tls.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let policy = ProbePolicy {
+            allow_local: true,
+            allow_insecure_http: false,
+        };
+        let target =
+            ProbeTarget::parse(&format!("https://127.0.0.1:{port}/"), Some("TLS"), policy)?;
+
+        // Without --ca-cert, untrusted self-signed cert fails TLS after TCP succeeds.
+        let untrusted = run_probes(std::slice::from_ref(&target), 3, IpFamily::V4, policy).await;
+        let fail = untrusted
+            .results
+            .first()
+            .ok_or("missing untrusted result")?;
+        assert!(!fail.transport_ok);
+        assert_eq!(fail.error_class, Some(ProbeErrorClass::Tls));
+        assert!(fail.tcp_ms.is_some());
+        assert!(fail.tls_ms.is_none());
+
+        // With additive --ca-cert, probe succeeds and reports tcp_ms, tls_ms, http_header_ms, and events.
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let ca_path = dir.path().join("loopback-ca.pem");
+        std::fs::write(&ca_path, ca_pem).map_err(|e| e.to_string())?;
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(32);
+        let trusted = run_probes_with_options(
+            &[target],
+            3,
+            ProbeOptions {
+                ip_family: IpFamily::V4,
+                policy,
+                transport: TransportConfig {
+                    proxy: crate::ProxyMode::None,
+                    ca_certs: vec![ca_path],
+                    use_env_ca: false,
+                },
+                events: Some(ev_tx),
+                run_id: Some("1122334455667788".into()),
+                privacy: false,
+            },
+        )
+        .await;
+        assert!(!trusted.proxied);
+        assert!(trusted.started_at_utc.ends_with('Z'));
+        assert!(trusted.finished_at_utc.ends_with('Z'));
+        let ok = trusted.results.first().ok_or("missing trusted result")?;
+        assert!(ok.transport_ok, "expected TLS pass, got {:?}", ok.error);
+        assert_eq!(ok.http_status, Some(401));
+        assert_eq!(ok.status_class, Some(StatusClass::AuthRequired));
+        assert!(ok.tcp_ms.is_some());
+        assert!(ok.tls_ms.is_some());
+        assert!(ok.http_header_ms.is_some());
+        assert!(ok.cold_ms.is_some());
+        assert!(ok.warm_median_ms.is_some());
+        assert_eq!(ok.samples, 3);
+        assert!(ok.effective_ping_ms().is_some());
+
+        const MAX_TEST_EVENTS: usize = 32;
+        let mut events = Vec::new();
+        for _ in 0..MAX_TEST_EVENTS {
+            let Ok(ev) = ev_rx.try_recv() else { break };
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.run_id == "1122334455667788"
+            && e.phase == "probe"
+            && e.http_status == Some(401)
+            && !e.proxied));
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loopback_proxied_probe_routes_via_explicit_proxy_and_enforces_no_proxy_ssrf()
+    -> Result<(), String> {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let proxy_port = proxy_listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .port();
+        let seen_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen_requests);
+        let proxy_task = tokio::spawn(async move {
+            const MAX_PROXY_ACCEPTS: usize = 6;
+            const MAX_PROXY_READS: usize = 16;
+            for _ in 0..MAX_PROXY_ACCEPTS {
+                let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 1024];
+                for _ in 0..MAX_PROXY_READS {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => break,
+                    };
+                    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    if !req.starts_with("HEAD http://") {
+                        break;
+                    }
+                    seen_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reply = if req.contains("/require-auth") {
+                        b"HTTP/1.1 407 Proxy Auth Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                            .as_slice()
+                    };
+                    if sock.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let policy = ProbePolicy {
+            allow_local: true,
+            allow_insecure_http: true,
+        };
+        let target = ProbeTarget::parse("http://127.0.0.1:9/", Some("ViaProxy"), policy)?;
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(16);
+        let report = run_probes_with_options(
+            &[target],
+            2,
+            ProbeOptions {
+                ip_family: IpFamily::V4,
+                policy,
+                transport: TransportConfig {
+                    proxy: crate::ProxyMode::Explicit(format!("http://127.0.0.1:{proxy_port}")),
+                    ca_certs: Vec::new(),
+                    use_env_ca: false,
+                },
+                events: Some(ev_tx),
+                run_id: Some("deadbeef00112233".into()),
+                privacy: true,
+            },
+        )
+        .await;
+        assert!(report.proxied);
+        let outcome = report.results.first().ok_or("missing proxied outcome")?;
+        assert!(outcome.transport_ok);
+        assert_eq!(outcome.http_status, Some(200));
+        assert!(outcome.dns_ms.is_none());
+        assert!(outcome.tcp_ms.is_none());
+        assert!(outcome.tls_ms.is_none());
+        assert!(outcome.http_header_ms.is_none());
+        assert!(outcome.cold_ms.is_some());
+        assert_eq!(seen_requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        const MAX_TEST_EVENTS: usize = 16;
+        let mut events = Vec::new();
+        for _ in 0..MAX_TEST_EVENTS {
+            let Ok(ev) = ev_rx.try_recv() else { break };
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.proxied && e.host == "redacted"));
+
+        // HTTP 407 from proxy must classify as ProbeErrorClass::Proxy (transport_ok: false).
+        let auth_target =
+            ProbeTarget::parse("http://127.0.0.1:9/require-auth", Some("Auth407"), policy)?;
+        let rep_407 = run_probes_with_options(
+            &[auth_target],
+            1,
+            ProbeOptions {
+                ip_family: IpFamily::V4,
+                policy,
+                transport: TransportConfig {
+                    proxy: crate::ProxyMode::Explicit(format!("http://127.0.0.1:{proxy_port}")),
+                    ca_certs: Vec::new(),
+                    use_env_ca: false,
+                },
+                events: None,
+                run_id: None,
+                privacy: false,
+            },
+        )
+        .await;
+        assert!(
+            rep_407
+                .results
+                .first()
+                .is_some_and(|r| !r.transport_ok && r.error_class == Some(ProbeErrorClass::Proxy))
+        );
+
+        // B1 SSRF regression: under --use-env-proxy with NO_PROXY=localhost, probing
+        // localhost WITHOUT --allow-local routes to probe_direct and is blocked by SSRF policy.
+        let strict_policy = ProbePolicy {
+            allow_local: false,
+            allow_insecure_http: true,
+        };
+        let localhost_target =
+            ProbeTarget::parse("http://localhost:9/", Some("Bypass"), strict_policy)?;
+        let env_bypass = vec![
+            (
+                "HTTP_PROXY".into(),
+                format!("http://127.0.0.1:{proxy_port}"),
+            ),
+            ("NO_PROXY".into(), "localhost,127.0.0.1,::1".into()),
+        ];
+        let blocked_rep = run_probes_with_options_and_env(
+            &[localhost_target],
+            1,
+            ProbeOptions {
+                ip_family: IpFamily::V4,
+                policy: strict_policy,
+                transport: TransportConfig {
+                    proxy: crate::ProxyMode::Environment,
+                    ca_certs: Vec::new(),
+                    use_env_ca: false,
+                },
+                events: None,
+                run_id: None,
+                privacy: false,
+            },
+            &env_bypass,
+        )
+        .await;
+        assert!(!blocked_rep.proxied);
+        assert!(blocked_rep.results.first().is_some_and(
+            |r| !r.transport_ok && r.error_class == Some(ProbeErrorClass::SsrfBlocked)
+        ));
+
+        // Edge-bound witness for MAX_PROBE_TARGETS vs MAX_PROBE_TARGETS + 1 plus enum mappings.
+        assert_eq!(StatusClass::from_status(200), StatusClass::Ok);
+        assert_eq!(StatusClass::from_status(401), StatusClass::AuthRequired);
+        assert_eq!(ProbeErrorClass::Proxy.to_error_class(), ErrorClass::Proxy);
+        let closed_t = ProbeTarget::parse("http://127.0.0.1:9/", None, policy)?;
+        let at_cap = vec![closed_t.clone(); MAX_PROBE_TARGETS];
+        let over_cap = vec![closed_t; MAX_PROBE_TARGETS + 1];
+        assert_eq!(
+            run_probes(&at_cap, 1, IpFamily::V6, policy)
+                .await
+                .results
+                .len(),
+            MAX_PROBE_TARGETS
+        );
+        assert_eq!(
+            run_probes(&over_cap, 1, IpFamily::V6, policy)
+                .await
+                .results
+                .len(),
+            MAX_PROBE_TARGETS
+        );
+
+        proxy_task.abort();
         Ok(())
     }
 }

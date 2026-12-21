@@ -16,6 +16,7 @@ fn diagnostics() -> Diagnostics {
             download_samples: 3,
             upload_samples: 0,
         }),
+        ..Diagnostics::default()
     }
 }
 
@@ -454,6 +455,110 @@ fn import_then_redact_and_delete_only_selected_run() -> Result<()> {
     assert_eq!(remaining.first().ok_or("old row lost")?.id, 1);
     assert!(!serde_json::to_string(&remaining)?.contains("192.0.2.4"));
     assert!(db.delete(id).is_err());
+    Ok(())
+}
+
+#[test]
+fn proxied_runs_round_trip_utc_diagnostics_and_stay_isolated_in_prior_matching() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("proxied.db");
+    let db = History::open(&path)?;
+
+    let make_run = |down_mbps: f64, proxied: bool| {
+        let mut r = Run::now(Measurement {
+            ping_ms: 10.0,
+            jitter_ms: 1.0,
+            download_mbps: down_mbps,
+            upload_mbps: 50.0,
+            down_mb: 25.0,
+            up_mb: 10.0,
+            profile: Profile {
+                server: Route::Cloudflare.download_host().into(),
+                ..Profile::default()
+            },
+            diagnostics: Some(Diagnostics {
+                download_ms: 1000.0,
+                upload_ms: 1000.0,
+                started_at_utc: Some("2026-12-20T23:00:00.000Z".into()),
+                finished_at_utc: Some("2026-12-20T23:00:02.500Z".into()),
+                proxied,
+                ..Diagnostics::default()
+            }),
+        });
+        r.tested_at = "2026-12-20 18:00".into();
+        r
+    };
+
+    db.save(&make_run(100.0, false))?;
+    db.save(&make_run(110.0, false))?;
+    db.save(&make_run(5.0, true))?;
+    db.save(&make_run(120.0, false))?;
+
+    let target_direct = make_run(115.0, false);
+    let priors = prior_matching(&path, &target_direct, 20)?;
+    assert_eq!(priors.len(), 3);
+    assert!(priors.iter().all(|r| r.data.download_mbps >= 100.0));
+
+    let target_proxied = make_run(12.0, true);
+    assert!(prior_matching(&path, &target_proxied, 20)?.is_empty());
+
+    let (_, rows) = read(&path, 4, false)?;
+    let proxied_row = rows
+        .iter()
+        .find(|r| r.data.download_mbps == 5.0)
+        .ok_or("missing saved proxied row")?;
+    let diag = proxied_row
+        .data
+        .diagnostics
+        .as_ref()
+        .ok_or("missing diagnostics on proxied row")?;
+    assert!(diag.proxied);
+    assert_eq!(
+        diag.started_at_utc.as_deref(),
+        Some("2026-12-20T23:00:00.000Z")
+    );
+    assert_eq!(
+        diag.finished_at_utc.as_deref(),
+        Some("2026-12-20T23:00:02.500Z")
+    );
+
+    // Non-TEXT (BLOB) and oversized diagnostics rows must never error or OOM prior_matching.
+    db.0.execute(
+        "INSERT INTO results(tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,server,diagnostics)
+         VALUES('2026-12-20 18:01',10,130,50,25,10,?,x'FF')",
+        [Route::Cloudflare.download_host()],
+    )?;
+    let huge = format!(
+        "{{\"proxied\":true,\"pad\":\"{}\"}}",
+        "a".repeat(MAX_DIAGNOSTICS_BYTES + 64)
+    );
+    db.0.execute(
+        "INSERT INTO results(tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,server,diagnostics)
+         VALUES('2026-12-20 18:02',10,140,50,25,10,?,?)",
+        params![Route::Cloudflare.download_host(), huge],
+    )?;
+    // Tampered UTC timestamp in proxied row drops diagnostics on read() yet stays excluded from direct baselines.
+    let bad_utc_proxied = serde_json::to_string(&Diagnostics {
+        download_ms: 1000.0,
+        upload_ms: 1000.0,
+        started_at_utc: Some("not-a-timestamp\u{202e}".into()),
+        finished_at_utc: Some("2026-12-20T23:00:02.500Z".into()),
+        proxied: true,
+        ..Diagnostics::default()
+    })?;
+    db.0.execute(
+        "INSERT INTO results(tested_at,ping_ms,download_mbps,upload_mbps,down_mb,up_mb,server,diagnostics)
+         VALUES('2026-12-20 18:03',10,150,50,25,10,?,?)",
+        params![Route::Cloudflare.download_host(), bad_utc_proxied],
+    )?;
+    let (_, latest_bad_utc) = read(&path, 1, false)?;
+    let bad_row = latest_bad_utc.first().ok_or("missing bad-utc row")?;
+    assert_eq!(bad_row.data.download_mbps, 150.0);
+    assert!(bad_row.data.diagnostics.is_none());
+
+    let priors_after = prior_matching(&path, &target_direct, 20)?;
+    assert_eq!(priors_after.len(), 5);
+    assert!(prior_matching(&path, &target_direct, 0)?.is_empty());
     Ok(())
 }
 

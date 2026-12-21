@@ -240,7 +240,7 @@ fn display_text(row: &rusqlite::Row<'_>, index: Option<usize>) -> rusqlite::Resu
         .collect())
 }
 
-const MAX_DIAGNOSTICS_BYTES: usize = 1024;
+const MAX_DIAGNOSTICS_BYTES: usize = 2048;
 const MB: u64 = 1_000_000;
 const BASE_REPLY_BYTES: u64 = 64 * 1024;
 // The engine counts generated upload blocks, not bytes on the wire.
@@ -291,7 +291,39 @@ fn read_diagnostics(
     let valid_route = Route::ALL
         .into_iter()
         .any(|route| route_accepts_diagnostics(route, host, size, up_mb, &d));
-    (valid_route && valid_timings(&d)).then_some(d)
+    (valid_route && valid_timings(&d) && valid_utc_fields(&d)).then_some(d)
+}
+
+fn valid_utc_timestamp(s: &str) -> bool {
+    (20..=32).contains(&s.len())
+        && s.ends_with('Z')
+        && s.as_bytes().get(10) == Some(&b'T')
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'.' | b'Z'))
+        && s.parse::<jiff::Timestamp>().is_ok()
+}
+
+fn valid_utc_fields(d: &Diagnostics) -> bool {
+    d.started_at_utc.as_deref().is_none_or(valid_utc_timestamp)
+        && d.finished_at_utc.as_deref().is_none_or(valid_utc_timestamp)
+}
+
+#[derive(serde::Deserialize)]
+struct ProxiedFlag {
+    #[serde(default)]
+    proxied: bool,
+}
+
+fn raw_proxied_flag(row: &rusqlite::Row<'_>, index: usize) -> bool {
+    let Ok(ValueRef::Text(bytes)) = row.get_ref(index) else {
+        return false;
+    };
+    if bytes.len() > MAX_DIAGNOSTICS_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
+        return false;
+    }
+    serde_json::from_slice::<ProxiedFlag>(bytes)
+        .map(|flag| flag.proxied)
+        .unwrap_or(false)
 }
 
 fn route_accepts_diagnostics(
@@ -654,14 +686,16 @@ pub fn prune_before(path: &Path, before: &str) -> Result<usize> {
     Ok(deleted)
 }
 
-/// Fetch up to `limit` older runs matching the target run's server and payload
-/// budget so small `--history N` exports still compute full personal baselines.
+/// Fetch up to `limit` older direct runs matching the target run's server and
+/// payload budget so small `--history N` exports still compute full personal
+/// baselines. Proxied runs are isolated from direct baselines.
 pub fn prior_matching(path: &Path, target: &Run, limit: usize) -> Result<Vec<Run>> {
-    if path.is_symlink() || !path.try_exists()? {
+    if limit == 0 || path.is_symlink() || !path.try_exists()? {
         return Ok(Vec::new());
     }
     let m = &target.data;
-    if m.profile.server.is_empty()
+    if m.diagnostics.as_ref().is_some_and(|d| d.proxied)
+        || m.profile.server.is_empty()
         || !m.down_mb.is_finite()
         || !m.up_mb.is_finite()
         || m.down_mb <= 0.0
@@ -679,34 +713,64 @@ pub fn prior_matching(path: &Path, target: &Run, limit: usize) -> Result<Vec<Run
     if !has("server") || !has("down_mb") || !has("up_mb") {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, tested_at, ping_ms, download_mbps, upload_mbps, down_mb, up_mb, server \
+    let has_diag = has("diagnostics");
+    let sql = if has_diag {
+        "SELECT id, tested_at, ping_ms, download_mbps, upload_mbps, down_mb, up_mb, server, diagnostics \
          FROM results WHERE server = ?1 AND down_mb = ?2 AND up_mb = ?3 AND (?4 = 0 OR id < ?4) \
          AND ping_ms >= 0 AND download_mbps >= 0 AND upload_mbps >= 0 \
-         ORDER BY id DESC LIMIT ?5",
-    )?;
-    let lim: i64 = limit.try_into()?;
+         ORDER BY id DESC LIMIT ?5"
+    } else {
+        "SELECT id, tested_at, ping_ms, download_mbps, upload_mbps, down_mb, up_mb, server, NULL \
+         FROM results WHERE server = ?1 AND down_mb = ?2 AND up_mb = ?3 AND (?4 = 0 OR id < ?4) \
+         AND ping_ms >= 0 AND download_mbps >= 0 AND upload_mbps >= 0 \
+         ORDER BY id DESC LIMIT ?5"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    // Fetch extra rows in case many recent rows are proxied and skipped.
+    let fetch_limit: i64 = limit.saturating_mul(20).max(200).try_into()?;
     let rows = stmt.query_map(
-        params![m.profile.server, m.down_mb, m.up_mb, target.id, lim],
+        params![m.profile.server, m.down_mb, m.up_mb, target.id, fetch_limit],
         |r| {
+            let down_mb: f64 = r.get(5)?;
+            let up_mb: f64 = r.get(6)?;
+            let diag = if has_diag {
+                read_diagnostics(r, Some(8), Some(7), down_mb, up_mb)
+            } else {
+                None
+            };
+            let raw_proxied = has_diag && raw_proxied_flag(r, 8);
             let mut data = Measurement {
                 ping_ms: r.get(2)?,
                 download_mbps: r.get(3)?,
                 upload_mbps: r.get(4)?,
-                down_mb: r.get(5)?,
-                up_mb: r.get(6)?,
+                down_mb,
+                up_mb,
+                diagnostics: diag,
                 ..Measurement::default()
             };
             data.profile.server = display_text(r, Some(7))?;
-            Ok(Run {
-                id: r.get(0)?,
-                tested_at: display_text(r, Some(1))?,
-                jitter_recorded: false,
-                data,
-            })
+            Ok((
+                raw_proxied || data.diagnostics.as_ref().is_some_and(|d| d.proxied),
+                Run {
+                    id: r.get(0)?,
+                    tested_at: display_text(r, Some(1))?,
+                    jitter_recorded: false,
+                    data,
+                },
+            ))
         },
     )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut direct = Vec::with_capacity(limit);
+    for item in rows {
+        let (is_proxied, row) = item?;
+        if !is_proxied {
+            direct.push(row);
+            if direct.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(direct)
 }
 
 fn empty_schema(conn: &Connection) -> rusqlite::Result<bool> {

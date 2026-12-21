@@ -92,8 +92,12 @@ pub struct Baseline {
 }
 
 /// `older` starts directly after the selection, newest first. Never use a
-/// newer sample, the selection itself, or rows with missing endpoint data.
+/// newer sample, the selection itself, proxied measurements, or rows with
+/// missing endpoint data.
 pub fn baseline(m: &Measurement, older: &[Run]) -> Option<Baseline> {
+    if m.diagnostics.as_ref().is_some_and(|d| d.proxied) {
+        return None;
+    }
     let pair = hosts(m)?;
     if ![m.down_mb, m.up_mb]
         .iter()
@@ -105,7 +109,8 @@ pub fn baseline(m: &Measurement, older: &[Run]) -> Option<Baseline> {
         .iter()
         .map(|r| &r.data)
         .filter(|r| {
-            (r.down_mb, r.up_mb) == (m.down_mb, m.up_mb)
+            !r.diagnostics.as_ref().is_some_and(|d| d.proxied)
+                && (r.down_mb, r.up_mb) == (m.down_mb, m.up_mb)
                 && hosts(r) == Some(pair)
                 && [r.download_mbps, r.upload_mbps, r.ping_ms]
                     .iter()

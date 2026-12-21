@@ -145,3 +145,35 @@ fn nan_loaded_rtt_and_zero_durations_do_not_fabricate_directions_or_short_sample
     let tied = Insights::new(&row.data, &[], true);
     assert_eq!(tied.largest_delay_increase, Some("Both"));
 }
+
+#[test]
+fn proxied_runs_are_excluded_from_direct_baselines() {
+    let direct_1 = run(100.0);
+    let direct_2 = run(110.0);
+    let direct_3 = run(120.0);
+    let mut proxied = run(5.0);
+    proxied.data.diagnostics = Some(Diagnostics {
+        download_ms: 500.0,
+        upload_ms: 500.0,
+        proxied: true,
+        ..Diagnostics::default()
+    });
+
+    // A proxied run never receives a direct baseline.
+    let direct_history = vec![direct_1.clone(), direct_2.clone(), direct_3.clone()];
+    assert!(baseline(&proxied.data, &direct_history).is_none());
+
+    // Proxied rows in history are excluded when computing a direct run's baseline.
+    let mixed = vec![proxied.clone(), direct_1, direct_2, direct_3];
+    let current = run(105.0);
+    let base = baseline(&current.data, &mixed);
+    assert!(base.is_some());
+    if let Some(b) = base {
+        assert_eq!(b.count, 3);
+        assert_eq!(b.download_mbps, 110.0);
+    }
+
+    // Two direct rows plus one proxied row do not meet MIN_MATCHES (3).
+    let insufficient = vec![proxied, run(100.0), run(110.0)];
+    assert!(baseline(&current.data, &insufficient).is_none());
+}

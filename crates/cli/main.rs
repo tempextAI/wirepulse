@@ -20,10 +20,13 @@ use serde_json::json;
 use std::{
     io::{self, IsTerminal},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use wirepulse_core::{Grant, Route, VERSION};
+use wirepulse_core::{
+    AgentEnvReport, Grant, MAX_CA_CERT_FILES, MAX_LOOPBACK_PORTS, Route, VERSION,
+    inspect_agent_env, inspect_dual_stack, new_run_id, proxy_env_present,
+};
 
 #[derive(Debug)]
 enum CliError {
@@ -162,39 +165,51 @@ fn denied(args: &Options, message: &str) -> Result<ExitCode> {
     Ok(ExitCode::from(3))
 }
 
-fn check_measurement(args: &Options) -> Result<()> {
-    args.sla.validate()?;
-    if args.ipv4 && args.ipv6 {
-        return Err("Choose --ipv4 or --ipv6, not both".into());
+fn check_transport_and_doctor(
+    args: &Options,
+    is_doctor: bool,
+    is_probe: bool,
+    is_one_shot: bool,
+) -> Result<()> {
+    if args.proxy.is_some() && args.use_env_proxy {
+        return Err("Choose --proxy or --use-env-proxy, not both".into());
     }
-    let is_history = args.history.is_some()
-        || matches!(args.command, Some(Action::History { action: None, .. }));
-    let is_prune = matches!(
-        args.command,
-        Some(Action::History {
-            action: Some(HistoryAction::Prune { .. }),
-            ..
-        })
-    );
-    let format = args.output.chosen();
-    let is_one_shot = args.cli
-        || matches!(args.command, Some(Action::Run))
-        || (args.command.is_none()
-            && args.history.is_none()
-            && !args.doctor
-            && format.is_some_and(|f| f != Format::Tui));
-    if args.stream && (!is_one_shot || format != Some(Format::Ndjson)) {
-        return Err("--stream requires --ndjson on a one-shot run".into());
+    if args.ca_cert.len() > MAX_CA_CERT_FILES {
+        return Err(format!("At most {MAX_CA_CERT_FILES} --ca-cert files are permitted").into());
     }
-    if (args.since.is_some() || args.until.is_some() || args.offset > 0 || args.csv_full)
-        && !is_history
+    if args.loopback_port.len() > MAX_LOOPBACK_PORTS {
+        return Err(
+            format!("At most {MAX_LOOPBACK_PORTS} --loopback-port values are permitted").into(),
+        );
+    }
+    if (args.agent_env || args.dual_stack || !args.loopback_port.is_empty()) && !is_doctor {
+        return Err("--agent-env, --dual-stack and --loopback-port apply only to doctor".into());
+    }
+    let has_transport =
+        args.proxy.is_some() || args.use_env_proxy || !args.ca_cert.is_empty() || args.use_env_ca;
+    let allowed_none = args.command.is_none() && args.history.is_none() && !args.man;
+    if has_transport
+        && !is_doctor
+        && !is_probe
+        && !is_one_shot
+        && !allowed_none
+        && !matches!(args.command, Some(Action::Run | Action::Config { .. }))
     {
-        return Err("--since, --until, --offset and --csv-full apply only to history".into());
+        return Err(
+            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, probe, doctor and config"
+                .into(),
+        );
     }
-    if args.csv_full && format != Some(Format::Csv) {
-        return Err("--csv-full requires --csv".into());
-    }
-    let is_probe = matches!(args.command, Some(Action::Probe { .. }));
+    Ok(())
+}
+
+fn check_route_and_sla(
+    args: &Options,
+    is_one_shot: bool,
+    is_history: bool,
+    is_prune: bool,
+    is_probe: bool,
+) -> Result<()> {
     if args.sla.any() && (!is_one_shot && !is_history && !is_probe || is_prune) {
         return Err("Threshold assertions apply only to one-shot runs, probes and history".into());
     }
@@ -234,6 +249,44 @@ fn check_measurement(args: &Options) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn check_measurement(args: &Options) -> Result<()> {
+    args.sla.validate()?;
+    if args.ipv4 && args.ipv6 {
+        return Err("Choose --ipv4 or --ipv6, not both".into());
+    }
+    let is_history = args.history.is_some()
+        || matches!(args.command, Some(Action::History { action: None, .. }));
+    let is_prune = matches!(
+        args.command,
+        Some(Action::History {
+            action: Some(HistoryAction::Prune { .. }),
+            ..
+        })
+    );
+    let format = args.output.chosen();
+    let is_doctor = args.doctor || matches!(args.command, Some(Action::Doctor));
+    let is_probe = matches!(args.command, Some(Action::Probe { .. }));
+    let is_one_shot = args.cli
+        || matches!(args.command, Some(Action::Run))
+        || (args.command.is_none()
+            && args.history.is_none()
+            && !args.doctor
+            && format.is_some_and(|f| f != Format::Tui));
+    check_transport_and_doctor(args, is_doctor, is_probe, is_one_shot)?;
+    if args.stream && ((!is_one_shot && !is_probe) || format != Some(Format::Ndjson)) {
+        return Err("--stream requires --ndjson on a one-shot run or probe".into());
+    }
+    if (args.since.is_some() || args.until.is_some() || args.offset > 0 || args.csv_full)
+        && !is_history
+    {
+        return Err("--since, --until, --offset and --csv-full apply only to history".into());
+    }
+    if args.csv_full && format != Some(Format::Csv) {
+        return Err("--csv-full requires --csv".into());
+    }
+    check_route_and_sla(args, is_one_shot, is_history, is_prune, is_probe)
 }
 
 fn check_modes(args: &Options) -> Result<()> {
@@ -293,19 +346,22 @@ async fn dispatch(args: &Options) -> Result<ExitCode> {
 }
 
 async fn doctor(args: &Options) -> Result<ExitCode> {
+    if args.offline && !args.loopback_port.is_empty() {
+        return denied(args, "Offline mode forbids loopback socket checks");
+    }
     let settings = Settings::load_without_prefs(args)?;
     let (storage, storage_err) = match history::check(&settings.path) {
         Ok(state) => (state, None),
         Err(err) => ("error", Some(err.to_string())),
     };
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let offline = args.offline || args.dry_run;
-    let (network, net_err) = if offline {
+    let skip_network = args.offline || args.dry_run;
+    let (network, net_err) = if skip_network {
         ("skipped", None)
     } else {
         match tokio::time::timeout(
             settings.timeout.min(Duration::from_secs(8)),
-            wirepulse_engine::probe(),
+            wirepulse_engine::probe_with_transport(&settings.transport),
         )
         .await
         {
@@ -314,16 +370,53 @@ async fn doctor(args: &Options) -> Result<ExitCode> {
             Err(_) => ("timeout", Some("Diagnostics probe timed out".into())),
         }
     };
-    if let Some(error) = storage_err.or(net_err) {
-        json_line(
-            &json!({"ok":false,"version":VERSION,"sqlite":storage,"terminal":terminal,"network":network,"error":error}),
-        )?;
-        return Ok(ExitCode::FAILURE);
+    let agent_env: Option<AgentEnvReport> = args
+        .agent_env
+        .then(|| inspect_agent_env(&settings.transport.ca_certs, settings.private));
+    let dual_stack = if args.dual_stack || !args.loopback_port.is_empty() {
+        Some(inspect_dual_stack(&args.loopback_port, settings.private).await)
+    } else {
+        None
+    };
+    let ca_err = agent_env.as_ref().and_then(|rep| {
+        rep.has_errors().then(|| {
+            rep.issues
+                .iter()
+                .find(|i| i.severity == wirepulse_core::IssueSeverity::Error)
+                .map_or_else(
+                    || "Agent environment check failed".into(),
+                    |i| i.message.clone(),
+                )
+        })
+    });
+    let error = storage_err.or(net_err).or(ca_err);
+    let ok = error.is_none();
+    let mut doc = json!({
+        "ok": ok,
+        "version": VERSION,
+        "sqlite": storage,
+        "terminal": terminal,
+        "network": network,
+        "proxy_env_present": proxy_env_present(),
+        "proxied": settings.transport.is_proxied(),
+    });
+    if let Some(map) = doc.as_object_mut() {
+        if let Some(rep) = &agent_env {
+            map.insert("agent_env".into(), serde_json::to_value(rep)?);
+        }
+        if let Some(rep) = &dual_stack {
+            map.insert("dual_stack".into(), serde_json::to_value(rep)?);
+        }
+        if let Some(err) = &error {
+            map.insert("error".into(), json!(err));
+        }
     }
-    json_line(
-        &json!({"ok":true,"version":VERSION,"sqlite":storage,"terminal":terminal,"network":network}),
-    )?;
-    Ok(ExitCode::SUCCESS)
+    json_line(&doc)?;
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn prune_history(args: &Options, settings: &Settings, before: &str) -> Result<ExitCode> {
@@ -376,6 +469,8 @@ async fn run_cli_measurement(
     if args.offline {
         return denied(args, "Offline mode forbids network tests");
     }
+    let run_id = new_run_id();
+    let started = Instant::now();
     let grant = Grant::for_route(
         settings.size,
         settings.private,
@@ -383,11 +478,18 @@ async fn run_cli_measurement(
         settings.timeout,
         settings.route,
     )?
-    .with_ip_family(settings.ip_family);
+    .with_ip_family(settings.ip_family)
+    .with_transport(settings.transport.clone());
     let grant = if settings.loaded_latency {
         grant.with_loaded_latency()?
     } else {
         grant
+    };
+    let (grant, ev_rx) = if args.stream {
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(256);
+        (grant.with_events(ev_tx, run_id.clone()), Some(ev_rx))
+    } else {
+        (grant, None)
     };
     let mode = if args.stream {
         ProgressMode::NdjsonStream
@@ -401,11 +503,11 @@ async fn run_cli_measurement(
     } else {
         ProgressMode::Quiet
     };
-    let result = match run_one_shot(grant, mode).await? {
+    let result = match run_one_shot(grant, mode, ev_rx, &run_id, started).await? {
         OneShot::Done(result) => *result,
         OneShot::Interrupted(code) => {
             if args.stream {
-                report::stream_cancelled(code)?;
+                report::stream_cancelled(code, &run_id, started.elapsed().as_secs_f64() * 1000.0)?;
             }
             return Ok(ExitCode::from(code));
         }
@@ -423,6 +525,7 @@ async fn run_cli_measurement(
         format.unwrap_or_default(),
         &args.sla,
         args.stream,
+        args.stream.then_some(run_id.as_str()),
     )?;
     Ok(if passed {
         ExitCode::SUCCESS
@@ -559,7 +662,13 @@ async fn wait_interrupt() -> io::Result<u8> {
     tokio::signal::ctrl_c().await.map(|()| 130)
 }
 
-async fn run_one_shot(grant: Grant, mode: ProgressMode) -> Result<OneShot> {
+async fn run_one_shot(
+    grant: Grant,
+    mode: ProgressMode,
+    mut ev_rx: Option<tokio::sync::mpsc::Receiver<wirepulse_core::HttpStepEvent>>,
+    run_id: &str,
+    started: Instant,
+) -> Result<OneShot> {
     use std::io::Write;
     const MAX_ONE_SHOT_UPDATES: usize = 65_536;
     let (tx, mut rx) = watch::channel(Default::default());
@@ -578,6 +687,17 @@ async fn run_one_shot(grant: Grant, mode: ProgressMode) -> Result<OneShot> {
                 break Ok(OneShot::Interrupted(code));
             }
             result = &mut measure => break result.map(|m| OneShot::Done(Box::new(m))).map_err(Into::into),
+            maybe_ev = async {
+                match ev_rx.as_mut() {
+                    Some(chan) => chan.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if ev_rx.is_some() => {
+                match maybe_ev {
+                    Some(ev) => report::stream_http_step(&ev)?,
+                    None => ev_rx = None,
+                }
+            }
             changed = rx.changed(), if watching => {
                 if changed.is_ok() {
                     updates = updates.saturating_add(1);
@@ -585,7 +705,7 @@ async fn run_one_shot(grant: Grant, mode: ProgressMode) -> Result<OneShot> {
                     match mode {
                         ProgressMode::Quiet => {}
                         ProgressMode::NdjsonStream => {
-                            report::stream_progress(&p)?;
+                            report::stream_progress(&p, run_id, started.elapsed().as_secs_f64() * 1000.0)?;
                         }
                         ProgressMode::Interactive { plain } => {
                             let ratio = if p.progress.is_finite() { p.progress.clamp(0.0, 1.0) } else { 0.0 };
@@ -607,6 +727,11 @@ async fn run_one_shot(grant: Grant, mode: ProgressMode) -> Result<OneShot> {
             }
         }
     };
+    if let Some(chan) = ev_rx.as_mut() {
+        while let Ok(ev) = chan.try_recv() {
+            report::stream_http_step(&ev)?;
+        }
+    }
     if let ProgressMode::Interactive { plain } = mode
         && drew
     {
