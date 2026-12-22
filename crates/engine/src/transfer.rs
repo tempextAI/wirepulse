@@ -474,4 +474,127 @@ mod tests {
         up.publish(10_000_000, up_start + Duration::from_millis(200), true);
         assert_eq!(up_rx.borrow().up_samples, vec![400.0]);
     }
+
+    async fn read_fixed_post(stream: &mut tokio::net::TcpStream, body_bytes: usize) {
+        use tokio::io::AsyncReadExt;
+        let mut req = Vec::with_capacity(512 + body_bytes);
+        let mut buf = [0u8; 2048];
+        let mut target = None;
+        while req.len() < 16 * 1024 {
+            let Ok(n) = stream.read(&mut buf).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = buf.get(..n) {
+                req.extend_from_slice(slice);
+            }
+            if target.is_none()
+                && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                target = Some(pos + 4 + body_bytes);
+            }
+            if target.is_some_and(|need| req.len() >= need) {
+                break;
+            }
+        }
+    }
+
+    async fn spawn_upload_echo_server(
+        upload_bytes: usize,
+        reply_len: usize,
+        chunked: bool,
+    ) -> Result<(String, tokio::task::JoinHandle<()>), Error> {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|_| Error::Connect)?;
+        let addr = listener.local_addr().map_err(|_| Error::Connect)?;
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                read_fixed_post(&mut stream, upload_bytes).await;
+                if chunked {
+                    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _: std::io::Result<()> = stream.write_all(head).await;
+                    let first = reply_len.min(32 * 1024);
+                    let rest = reply_len.saturating_sub(first);
+                    for part in [first, rest] {
+                        if part == 0 {
+                            continue;
+                        }
+                        let prefix = format!("{part:x}\r\n");
+                        let _: std::io::Result<()> = stream.write_all(prefix.as_bytes()).await;
+                        let _: std::io::Result<()> = stream.write_all(&vec![b'x'; part]).await;
+                        let _: std::io::Result<()> = stream.write_all(b"\r\n").await;
+                    }
+                    let _: std::io::Result<()> = stream.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {reply_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _: std::io::Result<()> = stream.write_all(head.as_bytes()).await;
+                    let _: std::io::Result<()> = stream.write_all(&vec![b'x'; reply_len]).await;
+                }
+                let _: std::io::Result<()> = stream.shutdown().await;
+            }
+        });
+        Ok((format!("http://{addr}/backend/empty.php"), handle))
+    }
+
+    #[tokio::test]
+    async fn upload_reply_cap_allows_exact_64kib_and_rejects_64kib_plus_one_byte()
+    -> Result<(), Error> {
+        const UPLOAD_BYTES: usize = 1024;
+        const CAP: usize = 64 * 1024;
+        let client = crate::client().build()?;
+        let (tx, _) = watch::channel(Progress::default());
+
+        for chunked in [false, true] {
+            let (url, server) = spawn_upload_echo_server(UPLOAD_BYTES, CAP, chunked).await?;
+            let mut transfers = Transfers::default();
+            let rate = transfers
+                .upload(client.post(&url), UPLOAD_BYTES, &tx)
+                .await?;
+            assert!(rate.is_finite() && rate > 0.0);
+            assert_eq!(transfers.diagnostics.echo_bytes, count_u64(CAP));
+            let _: Result<(), tokio::task::JoinError> = server.await;
+
+            let (over_url, over_server) =
+                spawn_upload_echo_server(UPLOAD_BYTES, CAP + 1, chunked).await?;
+            let mut over_transfers = Transfers::default();
+            let err = over_transfers
+                .upload(client.post(&over_url), UPLOAD_BYTES, &tx)
+                .await;
+            assert!(
+                matches!(err, Err(Error::OversizedResponse)),
+                "expected OversizedResponse for chunked={chunked}, got {err:?}"
+            );
+            let _: Result<(), tokio::task::JoinError> = over_server.await;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ip_family_json_roundtrip_and_invalid_token_rejection() -> Result<(), Error> {
+        assert_eq!(IpFamily::default(), IpFamily::Auto);
+        for (family, token) in [
+            (IpFamily::Auto, "auto"),
+            (IpFamily::V4, "ipv4"),
+            (IpFamily::V6, "ipv6"),
+        ] {
+            assert_eq!(family.as_str(), token);
+            let json = serde_json::to_string(&family).map_err(|_| Error::Transport)?;
+            assert_eq!(json, format!("\"{token}\""));
+            let decoded: IpFamily = serde_json::from_str(&json).map_err(|_| Error::Transport)?;
+            assert_eq!(decoded, family);
+        }
+        for invalid in ["\"IPv4\"", "\"IPv6\"", "\"v4\"", "\"both\"", "\"\"", "4"] {
+            assert!(
+                serde_json::from_str::<IpFamily>(invalid).is_err(),
+                "expected invalid IpFamily token {invalid} to fail"
+            );
+        }
+        Ok(())
+    }
 }
