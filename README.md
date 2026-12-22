@@ -227,6 +227,12 @@ fn preview_budget() -> Result<(), String> {
 }
 ```
 
+To print the planned transfer for every route and size without sending traffic, run the bundled example:
+
+```sh
+cargo run --example budget_preview -p wirepulse-core
+```
+
 ---
 
 ## Modular Feature Matrix
