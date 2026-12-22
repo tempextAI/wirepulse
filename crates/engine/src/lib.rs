@@ -4,9 +4,11 @@
 
 mod env_diag;
 mod events;
+mod hops;
 mod loaded;
 mod probe;
 mod profile;
+mod qos;
 mod route;
 mod transfer;
 mod transport;
@@ -18,12 +20,17 @@ pub use env_diag::{
     proxy_env_present, proxy_env_present_in,
 };
 pub use events::{ErrorClass, EventSink, HttpStepEvent, new_run_id, now_utc_rfc3339_ms};
+pub use hops::{
+    HOP_TRACE_TIMEOUT, HopEntry, HopTrace, MAX_HOPS, parse_traceroute_output, redact_hop_trace,
+    trace_hops,
+};
 pub use loaded::MAX_LOADED_PROBES_PER_DIRECTION;
 pub use probe::{
-    DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, ProbeErrorClass, ProbeOptions,
-    ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, StatusClass, run_probes,
-    run_probes_with_options, validate_ip,
+    DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS, ModelCost,
+    ModelSpec, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
+    ProbeTarget, StatusClass, run_probes, run_probes_with_options, validate_ip,
 };
+pub use qos::{QosBand, QosInput, TransportQos, TransportQosFactors, compute_transport_qos};
 pub use route::Route;
 pub use transport::{
     MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, ProxyMode, TransportConfig, ValidatedTransport,

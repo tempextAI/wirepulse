@@ -308,7 +308,11 @@ impl Canvas<'_> {
                 self.left(
                     row_line.skip(date).first(route_w - 1),
                     tag,
-                    ink(if selected { c.text } else { c.muted }),
+                    ink(if selected {
+                        c.selected_ink(c.muted)
+                    } else {
+                        c.muted
+                    }),
                 );
             }
             if size_w > 0 {
@@ -316,7 +320,11 @@ impl Canvas<'_> {
                 self.right(
                     row_line.skip(date + route_w).first(size_w - 1),
                     sz,
-                    ink(if selected { c.text } else { c.muted }),
+                    ink(if selected {
+                        c.selected_ink(c.muted)
+                    } else {
+                        c.muted
+                    }),
                 );
             }
             self.right(

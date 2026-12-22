@@ -183,6 +183,9 @@ wirepulse run --size 25 --json --min-down 100 --min-up 20 --max-ping 35
 # Probe API or registry edge transport latency (DNS/cold/warm HEAD, zero API keys)
 wirepulse probe --preset dev --count 5 --max-ping 150
 
+# Add a bounded hop trace and transport quality score for AI provider endpoints
+wirepulse probe --preset ai --count 10 --hops
+
 # Filter saved history, export full diagnostics CSV, or print a redacted bug-report block
 wirepulse --offline history 20 --since 2026-12-01 --route hil --csv --csv-full
 wirepulse --offline support-summary
@@ -195,6 +198,7 @@ wirepulse --offline support-summary
 | `R` / `Esc` | Start a test or cancel an active transfer. |
 | `S` | Cycle payload presets (`25/10`, `50/20`, `100/25` MB) while idle. |
 | `E` | Open the route picker (`Enter` selects without running, `Esc` cancels). |
+| `N` | Open the Providers view to probe API endpoints on demand and browse models (`Esc` closes). |
 | `L` | Toggle latency under load (direct Cloudflare only). |
 | `I` | Open run insights (`↑`/`↓` to scroll, `Esc` to close). |
 | `Enter` | Inspect full details of the selected or unsaved run (`PageUp`/`PageDown` to scroll). |

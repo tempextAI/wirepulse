@@ -104,7 +104,11 @@ fn clean(text: &str, ascii: bool) -> Cow<'_, str> {
     // A profile label, timestamp or error is never allowed to position the
     // cursor, change the line direction, or spill into a neighbouring row.
     let replace = |ch: char| match ch {
-        '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => ' ',
         c if c.is_control() => ' ',
         '─' | '–' | '—' if ascii => '-',
         '·' if ascii => '|',
@@ -398,19 +402,26 @@ impl Canvas<'_> {
                 view.manual_save && view.pending_save.is_some() && !active,
             ),
             ("R", "Run", !active && !view.offline),
-            ("E", "Routes", !active),
+            ("E", if line.w < 96 { "Route" } else { "Routes" }, !active),
+            ("N", if line.w < 96 { "Prov" } else { "Providers" }, !active),
             ("S", "Size", !active),
             (
                 "I",
-                if line.w < 84 { "Stats" } else { "Insights" },
+                if line.w < 84 {
+                    "Stat"
+                } else if line.w < 96 {
+                    "Stats"
+                } else {
+                    "Insights"
+                },
                 !active && (saved || view.phase == Phase::Done),
             ),
             ("L", if line.w < 96 { "Load" } else { "Load RTT" }, !active),
-            ("P", "Privacy", true),
+            ("P", if line.w < 96 { "Priv" } else { "Privacy" }, true),
             ("C", "Theme", true),
             (
                 "D",
-                if line.w < 84 { "Del" } else { "Delete" },
+                if line.w < 96 { "Del" } else { "Delete" },
                 saved && !view.read_only && !active,
             ),
             (
@@ -558,7 +569,8 @@ pub(super) fn paint(surface: &mut dyn Surface, view: &View) {
         || view.confirm_clear.is_some()
         || view.confirm_load.is_some()
         || view.routes.is_some()
-        || view.insights.is_some();
+        || view.insights.is_some()
+        || view.endpoints.is_some();
     if modal {
         canvas.c = c.subdued();
     }

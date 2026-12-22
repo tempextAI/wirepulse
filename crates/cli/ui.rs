@@ -1,14 +1,21 @@
 use crate::{
     Result,
+    harness::{self, HarnessKind},
     history::{self, History, Run},
     options::{SaveMode, Settings},
+    probe::status_cell,
     quality::{self, Insights, Ranges},
     routes,
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
-use wirepulse_core::{Grant, Measurement, Profile, Progress, Route};
-use wirepulse_dashboard::{Dashboard, Key, Phase, Row, THEMES, View};
+use wirepulse_core::{
+    DEFAULT_PROBE_SAMPLES, Grant, MAX_PROBE_TARGETS, Measurement, ProbeGrant, ProbeOutcome,
+    ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, Profile, Progress, QosBand, Route,
+};
+use wirepulse_dashboard::{
+    Dashboard, EndpointProbeRow, EndpointsDrill, EndpointsOverlay, Key, Phase, Row, THEMES, View,
+};
 
 struct Active {
     task: JoinHandle<std::result::Result<Measurement, String>>,
@@ -16,6 +23,26 @@ struct Active {
     private: bool,
 }
 impl Drop for Active {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct HarnessDiscovered {
+    summary: String,
+    targets: Vec<ProbeTarget>,
+}
+
+struct ProbeTaskOutput {
+    report: ProbeReport,
+    discovered: Option<HarnessDiscovered>,
+}
+
+struct ActiveProbe {
+    task: JoinHandle<std::result::Result<ProbeTaskOutput, String>>,
+    private: bool,
+}
+impl Drop for ActiveProbe {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -113,10 +140,27 @@ struct App {
     unsaved: Option<Run>,
     last: Profile,
     active: Option<Active>,
+    active_probe: Option<ActiveProbe>,
+    feed_targets: Vec<ProbeTarget>,
+    harness_kind: Option<HarnessKind>,
+    harness_targets: Vec<ProbeTarget>,
+    harness_summary: Option<String>,
+    endpoint_sets: Vec<String>,
+    endpoint_set_idx: usize,
+    endpoint_hops: bool,
 }
 
 impl App {
+    #[cfg(test)]
     fn open(settings: Settings) -> Result<Self> {
+        Self::open_with_feed(settings, Vec::new(), None)
+    }
+
+    fn open_with_feed(
+        settings: Settings,
+        feed_targets: Vec<ProbeTarget>,
+        harness_kind: Option<HarnessKind>,
+    ) -> Result<Self> {
         let db = if settings.save == SaveMode::Automatic {
             Some(History::open(&settings.path)?)
         } else {
@@ -147,6 +191,23 @@ impl App {
             loaded_latency: settings.loaded_latency,
             ..View::default()
         };
+        let mut endpoint_sets = Vec::new();
+        if !feed_targets.is_empty() {
+            endpoint_sets.push("feed".to_owned());
+        }
+        if harness_kind.is_some() {
+            endpoint_sets.push("harness".to_owned());
+            endpoint_sets.push("ai".to_owned());
+        } else {
+            endpoint_sets.push("ai".to_owned());
+            endpoint_sets.push("harness".to_owned());
+        }
+        endpoint_sets.push("dev".to_owned());
+        for name in settings.probe_sets.keys() {
+            if name != "feed" && name != "harness" && !endpoint_sets.contains(name) {
+                endpoint_sets.push(name.clone());
+            }
+        }
         let mut app = Self {
             db,
             clear_version: None,
@@ -155,6 +216,14 @@ impl App {
             unsaved: None,
             view,
             active: None,
+            active_probe: None,
+            feed_targets,
+            harness_kind,
+            harness_targets: Vec::new(),
+            harness_summary: None,
+            endpoint_sets,
+            endpoint_set_idx: 0,
+            endpoint_hops: false,
             last: Profile::default(),
         };
         app.refresh();
@@ -162,13 +231,16 @@ impl App {
     }
     fn idle_status(settings: &Settings) -> String {
         if settings.route != Route::Cloudflare {
-            format!("Next: {} / LibreSpeed", settings.route.label())
+            format!(
+                "Next: {} / LibreSpeed · N providers",
+                settings.route.label()
+            )
         } else if settings.offline {
-            "Browse local history".into()
+            "Browse local history · N providers".into()
         } else if settings.fallback {
-            "Cloudflare with fallback".into()
+            "Cloudflare + fallback · N providers".into()
         } else {
-            "R to test · E for routes".into()
+            "R test · E routes · N providers".into()
         }
     }
     fn refresh(&mut self) {
@@ -386,6 +458,7 @@ impl App {
         Ok(())
     }
     async fn tick(&mut self) -> Result<()> {
+        self.tick_probe().await?;
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -498,6 +571,8 @@ impl App {
                 self.view.up_mb = up;
                 self.toggle_load()?;
             }
+        } else if self.view.endpoints.is_some() {
+            self.endpoints_key(key)?;
         } else if let Some(insights) = &mut self.view.insights {
             if !Self::insights_key(insights, key) {
                 self.view.insights = None;
@@ -693,6 +768,7 @@ impl App {
                     self.view.privacy,
                 )?);
             }
+            Key::Endpoints if self.active.is_none() => self.open_endpoints(),
             Key::Escape if self.active.take().is_some() => {
                 self.browse(self.view.selected);
                 self.view.status = "Cancelled · Press R to try again".into();
@@ -715,9 +791,700 @@ impl App {
             Key::Privacy => self.toggle_privacy()?,
             Key::Trends => self.toggle_trends()?,
             Key::Theme => self.cycle_theme()?,
-            Key::Insights | Key::LoadedLatency | Key::Routes | Key::Size | Key::Escape => {}
+            Key::Insights
+            | Key::LoadedLatency
+            | Key::Routes
+            | Key::Endpoints
+            | Key::Harness
+            | Key::Models
+            | Key::Back
+            | Key::Tab
+            | Key::Hops
+            | Key::Size
+            | Key::Escape => {}
         }
         Ok(true)
+    }
+
+    fn current_endpoint_set(&self) -> &str {
+        self.endpoint_sets
+            .get(self.endpoint_set_idx)
+            .map_or("ai", String::as_str)
+    }
+
+    fn endpoint_targets(&self, set_name: &str) -> Vec<ProbeTarget> {
+        let policy = ProbePolicy::default();
+        let mut list = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |target: ProbeTarget| {
+            if list.len() < MAX_PROBE_TARGETS && seen.insert(target.url.clone()) {
+                list.push(target);
+            }
+        };
+        match set_name {
+            "feed" if !self.feed_targets.is_empty() => {
+                for t in &self.feed_targets {
+                    push_unique(t.clone());
+                }
+            }
+            "harness" => {
+                for t in &self.harness_targets {
+                    push_unique(t.clone());
+                }
+            }
+            "ai" => {
+                for &(label, url) in ProbePreset::Ai.targets() {
+                    if let Ok(t) = ProbeTarget::parse(url, Some(label), policy) {
+                        push_unique(t);
+                    }
+                }
+            }
+            "dev" => {
+                for &(label, url) in ProbePreset::Dev.targets() {
+                    if let Ok(t) = ProbeTarget::parse(url, Some(label), policy) {
+                        push_unique(t);
+                    }
+                }
+            }
+            custom => {
+                if let Some(urls) = self.settings.probe_sets.get(custom) {
+                    for raw in urls {
+                        if let Ok(t) = ProbeTarget::parse(raw, None, policy) {
+                            push_unique(t);
+                        }
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    fn format_models_line(
+        active: Option<bool>,
+        auth_note: Option<&str>,
+        models: &[String],
+    ) -> String {
+        let auth_prefix = if let Some(note) = auth_note {
+            Some(note.to_owned())
+        } else {
+            match active {
+                Some(true) => Some("Harness auth: active".into()),
+                Some(false) => Some("Harness auth: inactive".into()),
+                None => None,
+            }
+        };
+        if models.is_empty() {
+            return auth_prefix.unwrap_or_default();
+        }
+        let shown: Vec<&str> = models.iter().take(4).map(String::as_str).collect();
+        let extra = models.len().saturating_sub(shown.len());
+        let models_part = if extra > 0 {
+            format!(
+                "Models ({}): {}, +{extra} more",
+                models.len(),
+                shown.join(", ")
+            )
+        } else {
+            format!("Models ({}): {}", models.len(), shown.join(", "))
+        };
+        match auth_prefix {
+            Some(prefix) => format!("{prefix} · {models_part}"),
+            None => models_part,
+        }
+    }
+
+    fn preview_endpoint_rows(targets: &[ProbeTarget]) -> Vec<EndpointProbeRow> {
+        targets
+            .iter()
+            .map(|t| {
+                let status: String = match t.active {
+                    Some(true) => "active · preview".into(),
+                    Some(false) => {
+                        if t.auth_note
+                            .as_deref()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains("expired"))
+                        {
+                            "expired · preview".into()
+                        } else {
+                            "inactive · preview".into()
+                        }
+                    }
+                    None => "preview".into(),
+                };
+                let models = Self::format_models_line(t.active, t.auth_note.as_deref(), &t.models);
+                let model_rows = models::build_model_rows(
+                    &models::ProviderContext {
+                        label: &t.label,
+                        status: &status,
+                        qos: None,
+                        warm_ms: None,
+                        auth_note: t.auth_note.as_deref(),
+                    },
+                    &t.models,
+                    &t.model_specs,
+                );
+                EndpointProbeRow {
+                    label: t.label.clone(),
+                    host: t.host.clone(),
+                    status,
+                    detail: format!("Preview only · {}", t.url),
+                    models,
+                    active: t.active,
+                    model_rows,
+                    ..EndpointProbeRow::default()
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn outcome_to_row(item: &ProbeOutcome) -> EndpointProbeRow {
+        let band_short = match item.qos.band {
+            QosBand::Excellent => "EXC",
+            QosBand::Good => "GOOD",
+            QosBand::Fair => "FAIR",
+            QosBand::Poor => "POOR",
+        };
+        let status = status_cell(item);
+        let fmt_opt = |v: Option<f64>| v.map_or_else(|| "--".into(), |x| format!("{x:.1}"));
+        let hops_part = item.hops.as_ref().map_or_else(String::new, |h| {
+            format!(
+                " · hops:{}{}",
+                h.hop_count,
+                if h.reached_target { "" } else { "+" }
+            )
+        });
+        let http_part = if item.transport_ok {
+            match (item.http_status, item.status_class) {
+                (Some(code), Some(cls)) => format!(" · {}", cls.edge_detail_note(code)),
+                _ => String::new(),
+            }
+        } else {
+            item.error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(" · {e}"))
+        };
+        let detail = format!(
+            "DNS {} · TCP {} · TLS {} · HDR {} ms · loss {:.0}%{hops_part}{http_part}",
+            fmt_opt(item.dns_ms),
+            fmt_opt(item.tcp_ms),
+            fmt_opt(item.tls_ms),
+            fmt_opt(item.http_header_ms),
+            item.loss_pct,
+        );
+        let models = Self::format_models_line(item.active, item.auth_note.as_deref(), &item.models);
+        let warm_ms = item.warm_median_ms.or(item.cold_ms);
+        let model_rows = models::build_model_rows(
+            &models::ProviderContext {
+                label: &item.label,
+                status: &status,
+                qos: Some((item.qos.score, item.qos.band)),
+                warm_ms,
+                auth_note: item.auth_note.as_deref(),
+            },
+            &item.models,
+            &item.model_specs,
+        );
+        EndpointProbeRow {
+            label: item.label.clone(),
+            host: item.host.clone(),
+            qos_score: Some(item.qos.score),
+            qos_band: band_short.into(),
+            warm_ms,
+            p95_ms: item.p95_ms,
+            jitter_ms: item.jitter_ms,
+            loss_pct: Some(item.loss_pct),
+            hops: item.hops.as_ref().map(|h| h.hop_count),
+            status,
+            detail,
+            models,
+            active: item.active,
+            model_rows,
+        }
+    }
+
+    fn open_endpoints(&mut self) {
+        let set_name = self.current_endpoint_set().to_owned();
+        let targets = self.endpoint_targets(&set_name);
+        let status = if self.settings.offline {
+            "Offline preview · restart without --offline to probe".into()
+        } else if set_name == "harness" && targets.is_empty() {
+            let detected: Vec<&'static str> = harness::detect_installed()
+                .into_iter()
+                .map(HarnessKind::as_str)
+                .collect();
+            if detected.is_empty() {
+                "No harness on PATH · press F for ai/dev or pass --targets-json".into()
+            } else {
+                format!(
+                    "Detected {} · press A or R/Enter to check auth, models & probe",
+                    detected.join(", ")
+                )
+            }
+        } else if set_name == "harness" {
+            let summary = self
+                .harness_summary
+                .as_deref()
+                .unwrap_or("installed harness");
+            format!(
+                "{summary} ({} providers) · Enter/M models · R/A refresh",
+                targets.len()
+            )
+        } else {
+            format!(
+                "Preview ({} targets) · R edge probe · A harness auth",
+                targets.len()
+            )
+        };
+        self.view.endpoints = Some(EndpointsOverlay {
+            set_name,
+            running: false,
+            hops_enabled: self.endpoint_hops && !self.settings.offline,
+            status,
+            cursor: 0,
+            rows: Self::preview_endpoint_rows(&targets),
+            drill: EndpointsDrill::Providers,
+            model_cursor: 0,
+            model_detail_offset: 0,
+        });
+    }
+
+    fn start_harness_probe(&mut self) -> Result<()> {
+        if self.active_probe.is_some() {
+            return Ok(());
+        }
+        if self.settings.offline {
+            if let Some(ep) = &mut self.view.endpoints {
+                ep.status = "Offline: restart without --offline to query installed harness".into();
+            }
+            return Ok(());
+        }
+        if let Some(idx) = self.endpoint_sets.iter().position(|s| s == "harness") {
+            self.endpoint_set_idx = idx;
+        }
+        let kind = self.harness_kind.unwrap_or(HarnessKind::Auto);
+        let timeout = self.settings.timeout.min(Duration::from_secs(60));
+        let ip_family = self.settings.ip_family;
+        let transport = self.settings.transport.clone();
+        let private = self.view.privacy;
+        let with_hops = self.endpoint_hops;
+
+        let task = tokio::spawn(async move {
+            let discovered = harness::discover(kind, ProbePolicy::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut summary = if discovered.harnesses_used.is_empty() {
+                kind.as_str().to_owned()
+            } else {
+                discovered.harnesses_used.join("+")
+            };
+            if discovered.skipped_unmapped > 0 {
+                summary.push_str(&format!(" ({} skipped)", discovered.skipped_unmapped));
+            }
+            let grant = ProbeGrant::new(
+                discovered.targets.clone(),
+                DEFAULT_PROBE_SAMPLES,
+                ip_family,
+                ProbePolicy::default(),
+                timeout,
+            )?
+            .with_transport(transport)
+            .with_privacy(private)
+            .with_hops(with_hops);
+            let report = grant.run().await?;
+            Ok(ProbeTaskOutput {
+                report,
+                discovered: Some(HarnessDiscovered {
+                    summary,
+                    targets: discovered.targets,
+                }),
+            })
+        });
+
+        self.active_probe = Some(ActiveProbe { task, private });
+        if let Some(ep) = &mut self.view.endpoints {
+            ep.set_name = "harness".into();
+            ep.running = true;
+            ep.drill = EndpointsDrill::Providers;
+            ep.cursor = 0;
+            ep.model_cursor = 0;
+            ep.model_detail_offset = 0;
+            ep.rows = Self::preview_endpoint_rows(&self.harness_targets);
+            ep.status = format!(
+                "Discovering auth & models ({}) and probing endpoints...",
+                kind.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    fn start_endpoints_probe(&mut self) -> Result<()> {
+        if self.active_probe.is_some() {
+            return Ok(());
+        }
+        if self.settings.offline {
+            if let Some(ep) = &mut self.view.endpoints {
+                ep.status = "Offline: restart without --offline to run probes".into();
+            }
+            return Ok(());
+        }
+        let set_name = self.current_endpoint_set().to_owned();
+        if set_name == "harness" {
+            return self.start_harness_probe();
+        }
+        let targets = self.endpoint_targets(&set_name);
+        if targets.is_empty() {
+            if let Some(ep) = &mut self.view.endpoints {
+                ep.status = format!("No valid targets in set `{set_name}`");
+            }
+            return Ok(());
+        }
+        let timeout = self.settings.timeout.min(Duration::from_secs(60));
+        let private = self.view.privacy;
+        let grant = match ProbeGrant::new(
+            targets,
+            DEFAULT_PROBE_SAMPLES,
+            self.settings.ip_family,
+            ProbePolicy::default(),
+            timeout,
+        ) {
+            Ok(grant) => grant
+                .with_transport(self.settings.transport.clone())
+                .with_privacy(private)
+                .with_hops(self.endpoint_hops),
+            Err(err) => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.status = format!("Cannot start probe: {err}");
+                }
+                return Ok(());
+            }
+        };
+        self.active_probe = Some(ActiveProbe {
+            task: tokio::spawn(async move {
+                let report = grant.run().await?;
+                Ok(ProbeTaskOutput {
+                    report,
+                    discovered: None,
+                })
+            }),
+            private,
+        });
+        if let Some(ep) = &mut self.view.endpoints {
+            ep.running = true;
+            ep.drill = EndpointsDrill::Providers;
+            ep.model_cursor = 0;
+            ep.model_detail_offset = 0;
+            ep.status = format!("Probing `{set_name}` (DNS/TCP/TLS/HEAD + QoS)...");
+        }
+        Ok(())
+    }
+
+    async fn tick_probe(&mut self) -> Result<()> {
+        let Some(active) = self.active_probe.as_ref() else {
+            return Ok(());
+        };
+        if !active.task.is_finished() {
+            return Ok(());
+        }
+        let mut finished = self
+            .active_probe
+            .take()
+            .ok_or("Missing completed endpoint probe")?;
+        let outcome = (&mut finished.task).await?;
+        let Some(ep) = &mut self.view.endpoints else {
+            return Ok(());
+        };
+        ep.running = false;
+        match outcome {
+            Ok(mut output) => {
+                if finished.private || self.view.privacy {
+                    output.report.redact();
+                }
+                if let Some(discovered) = output.discovered {
+                    self.harness_targets = discovered.targets;
+                    self.harness_summary = Some(discovered.summary);
+                }
+                let ok_count = output
+                    .report
+                    .results
+                    .iter()
+                    .filter(|r| r.transport_ok)
+                    .count();
+                let active_count = output
+                    .report
+                    .results
+                    .iter()
+                    .filter(|r| r.active == Some(true))
+                    .count();
+                ep.rows = output
+                    .report
+                    .results
+                    .iter()
+                    .map(Self::outcome_to_row)
+                    .collect();
+                ep.cursor = ep.cursor.min(ep.rows.len().saturating_sub(1));
+                ep.drill = EndpointsDrill::Providers;
+                ep.model_cursor = 0;
+                ep.model_detail_offset = 0;
+                ep.status = if ep.set_name == "harness" {
+                    let src = self.harness_summary.as_deref().unwrap_or("harness");
+                    format!(
+                        "Done · {ok_count}/{} reachable · {active_count} active · {src}",
+                        ep.rows.len()
+                    )
+                } else {
+                    format!(
+                        "Done · {ok_count}/{} reachable · {} samples/target",
+                        ep.rows.len(),
+                        output.report.samples_per_target
+                    )
+                };
+            }
+            Err(err) => {
+                ep.status = format!("Probe failed: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    fn open_provider_models(&mut self) -> bool {
+        let Some(ep) = &mut self.view.endpoints else {
+            return false;
+        };
+        if ep.running {
+            return false;
+        }
+        let has_models = ep
+            .rows
+            .get(ep.cursor)
+            .is_some_and(|row| !row.model_rows.is_empty());
+        if has_models {
+            ep.drill = EndpointsDrill::Models;
+            ep.model_cursor = 0;
+            ep.model_detail_offset = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn endpoints_key(&mut self, key: &Key) -> Result<()> {
+        let drill = self
+            .view
+            .endpoints
+            .as_ref()
+            .map_or(EndpointsDrill::Providers, |ep| ep.drill);
+        match drill {
+            EndpointsDrill::ModelDetail => self.endpoints_detail_key(key),
+            EndpointsDrill::Models => self.endpoints_models_key(key),
+            EndpointsDrill::Providers => self.endpoints_providers_key(key),
+        }
+    }
+
+    fn endpoints_detail_key(&mut self, key: &Key) -> Result<()> {
+        let max_off = self
+            .view
+            .endpoints
+            .as_ref()
+            .and_then(|ep| ep.rows.get(ep.cursor))
+            .and_then(|row| {
+                row.model_rows
+                    .get(self.view.endpoints.as_ref().map_or(0, |e| e.model_cursor))
+            })
+            .map_or(0, |model| model.detail_lines.len().saturating_sub(1));
+        match key {
+            Key::Up => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_detail_offset = ep.model_detail_offset.saturating_sub(1);
+                }
+            }
+            Key::Down => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_detail_offset = (ep.model_detail_offset + 1).min(max_off);
+                }
+            }
+            Key::PageUp => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_detail_offset = ep.model_detail_offset.saturating_sub(8);
+                }
+            }
+            Key::PageDown => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_detail_offset = (ep.model_detail_offset + 8).min(max_off);
+                }
+            }
+            Key::Home => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_detail_offset = 0;
+                }
+            }
+            Key::End => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_detail_offset = max_off;
+                }
+            }
+            Key::Escape | Key::Back => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.drill = EndpointsDrill::Models;
+                    ep.model_detail_offset = 0;
+                }
+            }
+            Key::Endpoints => {
+                self.active_probe = None;
+                self.view.endpoints = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn endpoints_models_key(&mut self, key: &Key) -> Result<()> {
+        let count = self
+            .view
+            .endpoints
+            .as_ref()
+            .and_then(|ep| ep.rows.get(ep.cursor))
+            .map_or(0, |row| row.model_rows.len());
+        let last = count.saturating_sub(1);
+        match key {
+            Key::Up => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = ep.model_cursor.saturating_sub(1);
+                }
+            }
+            Key::Down => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = (ep.model_cursor + 1).min(last);
+                }
+            }
+            Key::PageUp => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = ep.model_cursor.saturating_sub(10);
+                }
+            }
+            Key::PageDown => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = (ep.model_cursor + 10).min(last);
+                }
+            }
+            Key::Home => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = 0;
+                }
+            }
+            Key::End => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = last;
+                }
+            }
+            Key::Enter if count > 0 => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.model_cursor = ep.model_cursor.min(last);
+                    ep.drill = EndpointsDrill::ModelDetail;
+                    ep.model_detail_offset = 0;
+                }
+            }
+            Key::Escape | Key::Back => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.drill = EndpointsDrill::Providers;
+                }
+            }
+            Key::Endpoints => {
+                self.active_probe = None;
+                self.view.endpoints = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn endpoints_providers_key(&mut self, key: &Key) -> Result<()> {
+        match key {
+            Key::Up => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.cursor = ep.cursor.saturating_sub(1);
+                }
+            }
+            Key::Down => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    let last = ep.rows.len().saturating_sub(1);
+                    ep.cursor = (ep.cursor + 1).min(last);
+                }
+            }
+            Key::PageUp | Key::Home => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.cursor = 0;
+                }
+            }
+            Key::PageDown | Key::End => {
+                if let Some(ep) = &mut self.view.endpoints {
+                    ep.cursor = ep.rows.len().saturating_sub(1);
+                }
+            }
+            Key::Tab if self.active_probe.is_none() => {
+                if !self.endpoint_sets.is_empty() {
+                    self.endpoint_set_idx = (self.endpoint_set_idx + 1) % self.endpoint_sets.len();
+                    self.open_endpoints();
+                }
+            }
+            Key::Hops if self.active_probe.is_none() => self.toggle_endpoint_hops(),
+            Key::Models => self.handle_models_key(),
+            Key::Enter => {
+                if !self.open_provider_models() {
+                    self.start_endpoints_probe()?;
+                }
+            }
+            Key::Run => self.start_endpoints_probe()?,
+            Key::Harness => self.start_harness_probe()?,
+            Key::Escape => self.handle_endpoints_escape(),
+            Key::Endpoints => {
+                self.active_probe = None;
+                self.view.endpoints = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn toggle_endpoint_hops(&mut self) {
+        if self.settings.offline {
+            if let Some(ep) = &mut self.view.endpoints {
+                ep.status = "Hops tracing disabled in --offline mode".into();
+            }
+            return;
+        }
+        self.endpoint_hops = !self.endpoint_hops;
+        if let Some(ep) = &mut self.view.endpoints {
+            ep.hops_enabled = self.endpoint_hops;
+            ep.status = if self.endpoint_hops {
+                "Hops tracing enabled (press R/Enter to probe)".into()
+            } else {
+                "Hops tracing off".into()
+            };
+        }
+    }
+
+    fn handle_models_key(&mut self) {
+        if !self.open_provider_models()
+            && let Some(ep) = &mut self.view.endpoints
+            && !ep.running
+        {
+            ep.status = if self.settings.offline {
+                "No models listed on this provider".into()
+            } else {
+                "No models listed · press A to load authenticated models from harness".into()
+            };
+        }
+    }
+
+    fn handle_endpoints_escape(&mut self) {
+        if self.active_probe.take().is_some() {
+            if let Some(ep) = &mut self.view.endpoints {
+                ep.running = false;
+                ep.status = "Probe cancelled · press R to retry or Esc to close".into();
+            }
+        } else {
+            self.view.endpoints = None;
+        }
     }
     fn toggle_status(&mut self, msg: &str) {
         if self.view.phase == Phase::Error {
@@ -773,14 +1540,22 @@ impl App {
     }
 }
 
-// P10R-02-EXC: interactive TUI event loop exits only on operator quit or I/O error
-pub async fn run(settings: Settings) -> Result<()> {
-    let mut app = App::open(settings)?;
+// Interactive TUI event loop exits on operator quit or I/O error.
+pub async fn run(
+    settings: Settings,
+    feed_targets: Vec<ProbeTarget>,
+    harness_kind: Option<HarnessKind>,
+) -> Result<()> {
+    let mut app = App::open_with_feed(settings, feed_targets, harness_kind)?;
     let mut dashboard = Dashboard::open()?;
     loop {
         app.tick().await?;
         dashboard.draw(&app.view)?;
-        let delay = Duration::from_millis(if app.active.is_some() { 50 } else { 1000 });
+        let delay = Duration::from_millis(if app.active.is_some() || app.active_probe.is_some() {
+            50
+        } else {
+            1000
+        });
         if let Some(key) = tokio::task::block_in_place(|| dashboard.poll(delay))?
             && !app.input(key)?
         {
@@ -788,6 +1563,8 @@ pub async fn run(settings: Settings) -> Result<()> {
         }
     }
 }
+
+mod models;
 
 #[cfg(test)]
 mod save_tests;

@@ -8,6 +8,10 @@ fn privacy_allows(label: &str) -> bool {
 impl Canvas<'_> {
     pub(super) fn overlay(&mut self, view: &View) {
         let (w, h) = self.surface.size();
+        if let Some(ep) = &view.endpoints {
+            self.endpoints(ep, view, w, h);
+            return;
+        }
         if let Some(report) = &view.insights {
             self.insights(report, w, h);
             return;
@@ -267,12 +271,14 @@ impl Canvas<'_> {
                 "Baseline" | "History" => c.accent,
                 _ => c.muted,
             };
-            if report.lines.len() > count && start + i == report.offset {
+            let selected = report.lines.len() > count && start + i == report.offset;
+            let label_ink = if selected { c.selected_ink(ink) } else { ink };
+            if selected {
                 self.fill(line.area(stride), c.selected);
             } else if label == "History" {
                 self.fill(line.area(stride), c.panel.lerp(c.accent, 0.03));
             }
-            self.left(line.first(11), label, strong(ink));
+            self.left(line.first(11), label, strong(label_ink));
             let value = if stride == 2 {
                 line.below(1)
             } else {
@@ -374,6 +380,398 @@ impl Canvas<'_> {
         );
     }
 
+    fn endpoints(&mut self, ep: &crate::EndpointsOverlay, view: &View, w: u32, h: u32) {
+        match ep.drill {
+            crate::EndpointsDrill::Providers => self.endpoints_providers(ep, view, w, h),
+            crate::EndpointsDrill::Models => self.endpoints_models(ep, w, h),
+            crate::EndpointsDrill::ModelDetail => self.endpoints_model_detail(ep, w, h),
+        }
+    }
+
+    fn endpoints_providers(&mut self, ep: &crate::EndpointsOverlay, view: &View, w: u32, h: u32) {
+        let width = (w - 2).min(82);
+        let height = h.min(20);
+        let area = Rect::new((w - width) / 2, (h - height) / 2, width, height);
+        let c = self.c;
+        self.fill(Rect::new(area.x - 1, area.y, width + 2, height), c.base);
+        let tail = if ep.running {
+            format!("{} · probing", ep.set_name)
+        } else {
+            format!(
+                "{} · hops {}",
+                ep.set_name,
+                if ep.hops_enabled { "on" } else { "off" }
+            )
+        };
+        let first = self.panel(area, "Providers", &tail, c.accent);
+        let last = first.below(height - 3);
+
+        self.left(first, &ep.status, Style::fg(c.muted));
+
+        let wide = first.w >= 62;
+        let header = first.below(1);
+        if wide {
+            self.left(header.first(14), "Provider", Style::fg(c.muted));
+            self.right(header.skip(15).first(8), "QoS", Style::fg(c.muted));
+            self.right(header.skip(24).first(7), "Warm", Style::fg(c.muted));
+            self.right(header.skip(32).first(7), "p95", Style::fg(c.muted));
+            self.right(header.skip(40).first(6), "Jit", Style::fg(c.muted));
+            self.right(header.skip(47).first(4), "Hop", Style::fg(c.muted));
+            self.left(header.skip(53), "Status", Style::fg(c.muted));
+        } else {
+            self.left(header.first(13), "Provider", Style::fg(c.muted));
+            self.right(header.skip(14).first(7), "QoS", Style::fg(c.muted));
+            self.right(header.skip(22).first(6), "RTT", Style::fg(c.muted));
+            self.left(header.skip(29), "Status", Style::fg(c.muted));
+        }
+
+        let detail_rows: u32 = if height >= 16 {
+            2
+        } else if height >= 14 {
+            1
+        } else {
+            0
+        };
+        let list_top = header.below(1);
+        let list_capacity = idx(last.y.saturating_sub(list_top.y + detail_rows));
+        let start = super::history::window(ep.rows.len(), ep.cursor, list_capacity.max(1));
+
+        for (i, item) in ep.rows.iter().skip(start).take(list_capacity).enumerate() {
+            let row = list_top.below(col(i));
+            let selected = start + i == ep.cursor;
+            let row_ink = if selected {
+                self.badge(c.accent)
+            } else {
+                Style::fg(c.text)
+            };
+            if selected {
+                if self.mono {
+                    self.left(row, &" ".repeat(idx(row.w)), row_ink);
+                } else {
+                    self.fill(row.area(1), c.accent);
+                }
+            }
+            let qos_text = match item.qos_score {
+                Some(score) => format!("{score:>3} {}", item.qos_band),
+                None => "--".into(),
+            };
+            let qos_ink = self.qos_style(item.qos_score, selected, row_ink);
+            let status_ink = self.provider_status_style(&item.status, selected, row_ink);
+            let fmt_ms = |v: Option<f64>| value(v, 1);
+            let hop_text = item.hops.map_or_else(|| "--".into(), |h| h.to_string());
+
+            self.left(row.first(1), if selected { ">" } else { " " }, row_ink);
+            if wide {
+                self.left(row.skip(1).first(13), &item.label, row_ink);
+                self.right(row.skip(15).first(8), &qos_text, qos_ink);
+                self.right(row.skip(24).first(7), &fmt_ms(item.warm_ms), row_ink);
+                self.right(row.skip(32).first(7), &fmt_ms(item.p95_ms), row_ink);
+                self.right(row.skip(40).first(6), &fmt_ms(item.jitter_ms), row_ink);
+                self.right(row.skip(47).first(4), &hop_text, row_ink);
+                self.left(row.skip(53), &item.status, status_ink);
+            } else {
+                self.left(row.skip(1).first(12), &item.label, row_ink);
+                self.right(row.skip(14).first(7), &qos_text, qos_ink);
+                self.right(row.skip(22).first(6), &fmt_ms(item.warm_ms), row_ink);
+                self.left(row.skip(29), &item.status, status_ink);
+            }
+        }
+
+        if detail_rows >= 1
+            && let Some(item) = ep.rows.get(ep.cursor)
+        {
+            let d1 = last.below(0);
+            let detail_top = Line {
+                y: last.y.saturating_sub(detail_rows),
+                ..d1
+            };
+            let line1 = if item.detail.is_empty() {
+                item.host.as_str()
+            } else {
+                item.detail.as_str()
+            };
+            self.left(detail_top, line1, Style::fg(c.muted));
+            if detail_rows >= 2 {
+                let line2 = if !item.models.is_empty() {
+                    item.models.as_str()
+                } else {
+                    item.host.as_str()
+                };
+                self.left(detail_top.below(1), line2, Style::fg(c.text));
+            }
+        }
+
+        let hint = endpoints_providers_hint(ep, view, first.w);
+        self.center(last, hint, strong(c.accent));
+    }
+
+    fn qos_style(&self, score: Option<u8>, selected: bool, row_ink: Style) -> Style {
+        if selected {
+            return row_ink;
+        }
+        match score {
+            Some(85..=100) => strong(self.c.down),
+            Some(65..=84) => strong(self.c.accent),
+            Some(40..=64) => strong(self.c.ping),
+            Some(_) => strong(self.c.alert),
+            None => Style::fg(self.c.muted),
+        }
+    }
+
+    fn provider_status_style(&self, status: &str, selected: bool, row_ink: Style) -> Style {
+        if selected {
+            return row_ink;
+        }
+        if status.starts_with("err:") || status.contains("Srv ") {
+            strong(self.c.alert)
+        } else if status.starts_with("Expired")
+            || status.starts_with("Inactive")
+            || status.starts_with("expired")
+            || status.starts_with("inactive")
+        {
+            strong(self.c.ping)
+        } else if status.starts_with("Active")
+            || status.starts_with("active")
+            || status.starts_with("OK ")
+        {
+            strong(self.c.down)
+        } else if status.starts_with("Auth ") || status.starts_with("Redir ") {
+            strong(self.c.accent)
+        } else if status.starts_with("Edge ") {
+            Style::fg(self.c.text)
+        } else {
+            Style::fg(self.c.muted)
+        }
+    }
+
+    fn endpoints_models(&mut self, ep: &crate::EndpointsOverlay, w: u32, h: u32) {
+        let Some(provider) = ep.rows.get(ep.cursor) else {
+            return;
+        };
+        let width = (w - 2).min(86);
+        let height = h.min(22);
+        let area = Rect::new((w - width) / 2, (h - height) / 2, width, height);
+        let c = self.c;
+        self.fill(Rect::new(area.x - 1, area.y, width + 2, height), c.base);
+        let title = format!("Models · {}", provider.label);
+        let tail = format!("{} models", provider.model_rows.len());
+        let first = self.panel(area, &title, &tail, c.accent);
+        let last = first.below(height - 3);
+
+        let subheader = match (
+            provider.qos_score,
+            provider.warm_ms.filter(|ms| ms.is_finite() && *ms >= 0.0),
+        ) {
+            (Some(score), Some(ms)) => format!(
+                "{} · QoS {score} {} · Warm {ms:.1} ms",
+                provider.status, provider.qos_band
+            ),
+            (Some(score), None) => {
+                format!("{} · QoS {score} {}", provider.status, provider.qos_band)
+            }
+            _ => format!("{} · {}", provider.status, provider.host),
+        };
+        self.left(first, &subheader, Style::fg(c.muted));
+
+        let wide = first.w >= 66;
+        let header = first.below(1);
+        if wide {
+            let id_w = first.w.saturating_sub(42).max(16);
+            self.left(header.first(id_w), "Model", Style::fg(c.muted));
+            self.right(header.skip(id_w + 1).first(6), "Ctx", Style::fg(c.muted));
+            self.right(header.skip(id_w + 8).first(5), "Out", Style::fg(c.muted));
+            self.right(
+                header.skip(id_w + 14).first(14),
+                "In/Out $/1M",
+                Style::fg(c.muted),
+            );
+            self.left(header.skip(id_w + 30), "Caps", Style::fg(c.muted));
+        } else {
+            let id_w = first.w.saturating_sub(22).max(12);
+            self.left(header.first(id_w), "Model", Style::fg(c.muted));
+            self.right(header.skip(id_w + 1).first(6), "Ctx", Style::fg(c.muted));
+            self.right(header.skip(id_w + 8), "$/1M", Style::fg(c.muted));
+        }
+
+        let detail_rows: u32 = if height >= 16 {
+            2
+        } else if height >= 14 {
+            1
+        } else {
+            0
+        };
+        let list_top = header.below(1);
+        let list_capacity = idx(last.y.saturating_sub(list_top.y + detail_rows));
+        let cursor = ep
+            .model_cursor
+            .min(provider.model_rows.len().saturating_sub(1));
+        let start = super::history::window(provider.model_rows.len(), cursor, list_capacity.max(1));
+
+        for (i, model) in provider
+            .model_rows
+            .iter()
+            .skip(start)
+            .take(list_capacity)
+            .enumerate()
+        {
+            let row = list_top.below(col(i));
+            let selected = start + i == cursor;
+            let row_ink = if selected {
+                self.badge(c.accent)
+            } else {
+                Style::fg(c.text)
+            };
+            if selected {
+                if self.mono {
+                    self.left(row, &" ".repeat(idx(row.w)), row_ink);
+                } else {
+                    self.fill(row.area(1), c.accent);
+                }
+            }
+            let ctx_ink = if selected {
+                row_ink
+            } else if model.context_label == "--" {
+                Style::fg(c.muted)
+            } else {
+                strong(c.down)
+            };
+            let cost_ink = if selected {
+                row_ink
+            } else if model.cost_label == "--" {
+                Style::fg(c.muted)
+            } else if model.cost_label == "free" {
+                strong(c.down)
+            } else {
+                Style::fg(c.ping)
+            };
+            let caps_ink = if selected {
+                row_ink
+            } else if model.caps_label == "--" {
+                Style::fg(c.muted)
+            } else {
+                Style::fg(c.accent)
+            };
+
+            self.left(row.first(1), if selected { ">" } else { " " }, row_ink);
+            if wide {
+                let id_w = first.w.saturating_sub(42).max(16);
+                self.left(row.skip(1).first(id_w - 1), &model.id, row_ink);
+                self.right(row.skip(id_w + 1).first(6), &model.context_label, ctx_ink);
+                self.right(row.skip(id_w + 8).first(5), &model.output_label, row_ink);
+                self.right(row.skip(id_w + 14).first(14), &model.cost_label, cost_ink);
+                self.left(row.skip(id_w + 30), &model.caps_label, caps_ink);
+            } else {
+                let id_w = first.w.saturating_sub(22).max(12);
+                self.left(row.skip(1).first(id_w - 1), &model.id, row_ink);
+                self.right(row.skip(id_w + 1).first(6), &model.context_label, ctx_ink);
+                self.right(row.skip(id_w + 8), &model.cost_label, cost_ink);
+            }
+        }
+
+        if detail_rows >= 1
+            && let Some(model) = provider.model_rows.get(cursor)
+        {
+            let detail_top = Line {
+                y: last.y.saturating_sub(detail_rows),
+                ..last
+            };
+            let line1 = if model.name.is_empty() || model.name == model.id {
+                model.id.clone()
+            } else {
+                format!("{} · {}", model.id, model.name)
+            };
+            self.left(detail_top, &line1, strong(c.text));
+            if detail_rows >= 2 {
+                let line2 = if model.params_summary.is_empty() {
+                    "Press Enter for model parameters and pricing"
+                } else {
+                    model.params_summary.as_str()
+                };
+                self.left(detail_top.below(1), line2, Style::fg(c.muted));
+            }
+        }
+
+        let hint = if first.w >= 54 {
+            "Enter model specs  Arrows browse  Esc/B back to providers"
+        } else {
+            "Enter specs  Arrows  Esc/B back"
+        };
+        self.center(last, hint, strong(c.accent));
+    }
+
+    fn endpoints_model_detail(&mut self, ep: &crate::EndpointsOverlay, w: u32, h: u32) {
+        let Some(provider) = ep.rows.get(ep.cursor) else {
+            return;
+        };
+        let cursor = ep
+            .model_cursor
+            .min(provider.model_rows.len().saturating_sub(1));
+        let Some(model) = provider.model_rows.get(cursor) else {
+            return;
+        };
+        let width = (w - 2).min(80);
+        let height = h.min(22);
+        let area = Rect::new((w - width) / 2, (h - height) / 2, width, height);
+        let c = self.c;
+        self.fill(Rect::new(area.x - 1, area.y, width + 2, height), c.base);
+        let title = if model.name.is_empty() {
+            model.id.as_str()
+        } else {
+            model.name.as_str()
+        };
+        let first = self.panel(area, title, &provider.label, c.accent);
+        let last = first.below(height - 3);
+
+        let capacity = idx(last.y.saturating_sub(first.y));
+        let lines = &model.detail_lines;
+        let clipped = lines.len() > capacity;
+        let visible = capacity.saturating_sub(usize::from(clipped));
+        let start = ep
+            .model_detail_offset
+            .min(lines.len().saturating_sub(visible));
+        let label_width = lines
+            .iter()
+            .skip(start)
+            .take(visible)
+            .map(|(k, _)| col(k.chars().count()))
+            .max()
+            .map_or(0, |n| n.min(first.w / 3));
+
+        for (i, (label, val)) in lines.iter().skip(start).take(visible).enumerate() {
+            let line = first.below(col(i));
+            let label_ink = match label.as_str() {
+                "Context" | "Max output" => strong(c.down),
+                "Input / Output" | "Prompt cache" | "Long-context" => strong(c.ping),
+                "Reasoning" | "Effort levels" | "Temperature" | "Tools / JSON" | "Modalities"
+                | "Compat" => strong(c.up),
+                "Model ID" | "Provider" | "Auth" => strong(c.accent),
+                _ => Style::fg(c.muted),
+            };
+            self.left(line.first(label_width), label, label_ink);
+            self.left(line.skip(label_width + 2), val, Style::fg(c.text));
+        }
+
+        if clipped {
+            let end = (start + visible).min(lines.len());
+            self.center(
+                first.below(col(capacity) - 1),
+                &format!(
+                    "Specs {}-{end}/{} · Arrows/PgUp/PgDn",
+                    start + 1,
+                    lines.len()
+                ),
+                Style::fg(c.muted),
+            );
+        }
+
+        let hint = if clipped {
+            "Arrows scroll  Esc/B back to models"
+        } else {
+            "Esc/B back to models"
+        };
+        self.center(last, hint, strong(c.accent));
+    }
+
     fn help(&mut self, first: Line, height: u32, view: &View) {
         let bindings = [
             (
@@ -386,7 +784,7 @@ impl Canvas<'_> {
                 if view.offline { "Offline" } else { "Run test" },
             ),
             ("S", "Payload size", "Size"),
-            ("E", "Choose test route", "Routes"),
+            ("E  N", "Routes (E) · Providers (N)", "Routes/Prov"),
             ("I", "Run insights and history ranges", "Insights"),
             ("L", "Toggle loaded latency (extra probes)", "Load RTT"),
             ("Arrows", "Browse (j/k, g/G, PgUp/PgDn)", "Browse"),
@@ -432,5 +830,35 @@ impl Canvas<'_> {
         }
         let end = first.below(height - 1 - u32::from(height >= 18));
         self.center(end, "Esc  Close", strong(self.c.accent));
+    }
+}
+
+fn endpoints_providers_hint(ep: &crate::EndpointsOverlay, view: &View, width: u32) -> &'static str {
+    let selected_has_models = ep
+        .rows
+        .get(ep.cursor)
+        .is_some_and(|item| !item.model_rows.is_empty());
+    if ep.running {
+        "Probing providers...  Esc cancel"
+    } else if view.offline {
+        if selected_has_models {
+            "Enter/M models  F set  Esc close (offline)"
+        } else {
+            "F set  Arrows browse  Esc close (offline)"
+        }
+    } else if selected_has_models {
+        if width >= 66 {
+            "Enter/M models  R probe  A harness  F set  O hops  Esc"
+        } else if width >= 48 {
+            "Enter models  R probe  A auth  F set  O hops  Esc"
+        } else {
+            "Enter models  R  A  F  Esc"
+        }
+    } else if width >= 62 {
+        "R/Enter probe  A harness  F set  O hops  Esc close"
+    } else if width >= 46 {
+        "R probe  A harness  F set  O hops  Esc"
+    } else {
+        "R probe  A auth  F  O hops  Esc"
     }
 }

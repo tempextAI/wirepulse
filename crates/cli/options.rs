@@ -111,6 +111,12 @@ pub struct Options {
         action = ArgAction::Append
     )]
     pub loopback_port: Vec<u16>,
+    /// Read credential-free provider/target entries from a JSON file or stdin (`-`).
+    #[arg(long, global = true, value_name = "PATH|-")]
+    pub targets_json: Option<PathBuf>,
+    /// Discover authenticated providers and models from an installed AI harness (`auto`, `opencode`, `codex`, `claude`).
+    #[arg(long, global = true, value_enum)]
+    pub harness: Option<crate::harness::HarnessKind>,
     /// Path to a JSON configuration file (overrides WIREPULSE_CONFIG).
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -233,7 +239,7 @@ impl From<ProbePresetArg> for ProbePreset {
 pub enum Action {
     /// Run a speed test. Also available as --cli.
     Run,
-    /// Measure edge transport latency (DNS/cold/warm HTTP HEAD) to API or developer endpoints.
+    /// Measure edge transport latency, routing hops, and QoS to AI/API providers or developer endpoints.
     Probe {
         /// Target hostnames or HTTPS URLs.
         targets: Vec<String>,
@@ -243,10 +249,13 @@ pub enum Action {
         /// Named target list defined under `probe_sets` in config.json.
         #[arg(long, value_name = "NAME")]
         set: Option<String>,
-        /// Number of HTTP HEAD samples per target (1–10).
-        #[arg(long, default_value_t = DEFAULT_PROBE_SAMPLES, value_parser = clap::value_parser!(u8).range(1..=10))]
+        /// Number of HTTP HEAD samples per target (1–30).
+        #[arg(long, default_value_t = DEFAULT_PROBE_SAMPLES, value_parser = clap::value_parser!(u8).range(1..=30))]
         count: u8,
-        /// Permit loopback and private network targets (link-local metadata stays blocked).
+        /// Run a bounded OS hop trace (traceroute/tracert) per target after connecting.
+        #[arg(long)]
+        hops: bool,
+        /// Permit loopback and RFC 1918 / CGNAT targets (link-local metadata stays blocked).
         #[arg(long)]
         allow_local: bool,
         /// Permit plaintext http:// targets (HTTPS is required by default).

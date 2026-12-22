@@ -86,7 +86,9 @@ fn interruption_has_recovery_instead_of_an_empty_profile() {
         assert!(frame.contains("Cloudflare download failed"));
         assert!(frame.contains("Request interrupted. Try again later"));
         if w == 40 {
-            assert!(frame.contains("R Run") && frame.contains("E Routes"));
+            assert!(
+                frame.contains("R Run") && frame.contains("E Route") && frame.contains("N Prov")
+            );
         }
         if h >= 40 {
             assert!(frame.contains("R  Retry"));
@@ -631,7 +633,213 @@ fn all_themes_meet_wcag_aa_contrast_on_base_panel_and_selection() {
             ratio(p.accent, tint) >= 4.5 && ratio(p.text, tint) >= 4.5,
             "theme {name}: history divider tint contrast too low"
         );
+        for (metric_name, color) in [("ping", p.ping), ("down", p.down), ("up", p.up)] {
+            let idle_bg = p.card_bg(color, false);
+            let active_bg = p.card_bg(color, true);
+            for (fg_name, fg) in [("text", p.text), ("muted", p.muted), (metric_name, color)] {
+                let cr = ratio(fg, idle_bg);
+                assert!(cr >= 4.5, "theme {name}: idle card {fg_name} {cr:.2} < 4.5");
+            }
+            for (fg_name, fg) in [("text", p.text), (metric_name, color)] {
+                let cr = ratio(fg, active_bg);
+                assert!(
+                    cr >= 4.5,
+                    "theme {name}: active card {fg_name} {cr:.2} < 4.5"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn endpoints_overlay_renders_qos_hops_and_models_across_sizes_and_ascii() {
+    let mut view = sample();
+    view.endpoints = Some(crate::EndpointsOverlay {
+        set_name: "ai".into(),
+        running: false,
+        hops_enabled: true,
+        status: "Done · 2/2 reachable · 3 samples/target".into(),
+        cursor: 0,
+        rows: vec![
+            crate::EndpointProbeRow {
+                label: "OpenAI".into(),
+                host: "api.openai.com".into(),
+                qos_score: Some(92),
+                qos_band: "EXC".into(),
+                warm_ms: Some(14.2),
+                p95_ms: Some(18.5),
+                jitter_ms: Some(1.3),
+                loss_pct: Some(0.0),
+                hops: Some(7),
+                status: "Active · Auth 401".into(),
+                detail: "DNS 3.0 · TCP 9.0 · TLS 18.0 · HDR 14.0 ms · loss 0% · hops:7".into(),
+                models: "Models (2): gpt-5, o4-mini".into(),
+                active: Some(true),
+                model_rows: vec![
+                    crate::ModelRow {
+                        id: "gpt-5".into(),
+                        name: "GPT-5".into(),
+                        context_label: "1.05M".into(),
+                        output_label: "128K".into(),
+                        cost_label: "$2/$10".into(),
+                        caps_label: "R T V S".into(),
+                        params_summary: "Effort: low/medium/high/max · Temp: fixed".into(),
+                        detail_lines: vec![
+                            ("Model ID".into(), "gpt-5".into()),
+                            ("Context".into(), "1,050,000 tokens (1.05M)".into()),
+                            ("Max output".into(), "128,000 tokens (128K)".into()),
+                            ("Input / Output".into(), "$2 / $10 per 1M tokens".into()),
+                            ("Effort levels".into(), "low, medium, high, max".into()),
+                            ("Temperature".into(), "Fixed (not settable)".into()),
+                        ],
+                    },
+                    crate::ModelRow {
+                        id: "o4-mini".into(),
+                        name: "o4-mini".into(),
+                        context_label: "200K".into(),
+                        output_label: "100K".into(),
+                        cost_label: "$1.10/$4.40".into(),
+                        caps_label: "R T".into(),
+                        params_summary: "Reasoning · Tools".into(),
+                        detail_lines: vec![("Model ID".into(), "o4-mini".into())],
+                    },
+                ],
+            },
+            crate::EndpointProbeRow {
+                label: "Anthropic".into(),
+                host: "api.anthropic.com".into(),
+                qos_score: Some(78),
+                qos_band: "GOOD".into(),
+                warm_ms: Some(32.0),
+                p95_ms: Some(41.0),
+                jitter_ms: Some(3.1),
+                loss_pct: Some(0.0),
+                hops: Some(9),
+                status: "Edge 405".into(),
+                detail: "DNS 4.0 · TCP 12.0 · TLS 24.0 · HDR 20.0 ms · loss 0% · hops:9".into(),
+                models: String::new(),
+                active: None,
+                model_rows: Vec::new(),
+            },
+        ],
+        drill: crate::EndpointsDrill::Providers,
+        model_cursor: 0,
+        model_detail_offset: 0,
+    });
+
+    let idle = View {
+        phase: Phase::Idle,
+        ..sample()
+    };
+    let base_80 = picture(&idle, 80, 24);
+    assert!(
+        base_80.contains("N Prov"),
+        "missing N Prov at 80x24\n{base_80}"
+    );
+    let offline_save_84 = View {
+        phase: Phase::Idle,
+        offline: true,
+        read_only: false,
+        ..sample()
+    };
+    let base_84 = picture(&offline_save_84, 84, 44);
+    assert!(
+        base_84.contains("N Prov")
+            && base_84.contains("L Load")
+            && base_84.contains("D Del")
+            && base_84.contains("X Clear"),
+        "missing required footer controls at 84x44\n{base_84}"
+    );
+    let base_114 = picture(&idle, 114, 36);
+    assert!(
+        base_114.contains("N Providers"),
+        "missing N Providers at 114x36\n{base_114}"
+    );
+
+    let wide = picture(&view, 114, 36);
+    assert!(wide.contains("Providers"), "{wide}");
+    assert!(wide.contains("OpenAI"), "{wide}");
+    assert!(wide.contains("92 EXC"), "{wide}");
+    assert!(wide.contains("Active"), "{wide}");
+    assert!(wide.contains("Enter/M models"), "{wide}");
+    assert!(wide.contains("A harness"), "{wide}");
+    assert!(wide.contains("Models (2): gpt-5, o4-mini"), "{wide}");
+
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::Models;
+    }
+    let models_wide = picture(&view, 114, 36);
+    assert!(models_wide.contains("Models · OpenAI"), "{models_wide}");
+    assert!(models_wide.contains("gpt-5"), "{models_wide}");
+    assert!(models_wide.contains("1.05M"), "{models_wide}");
+    assert!(models_wide.contains("$2/$10"), "{models_wide}");
+    assert!(models_wide.contains("R T V S"), "{models_wide}");
+
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::ModelDetail;
+    }
+    let detail_wide = picture(&view, 114, 36);
+    assert!(detail_wide.contains("GPT-5"), "{detail_wide}");
+    assert!(detail_wide.contains("1,050,000 tokens"), "{detail_wide}");
+    assert!(
+        detail_wide.contains("$2 / $10 per 1M tokens"),
+        "{detail_wide}"
+    );
+    assert!(
+        detail_wide.contains("low, medium, high, max"),
+        "{detail_wide}"
+    );
+    assert!(
+        detail_wide.contains("Fixed (not settable)"),
+        "{detail_wide}"
+    );
+
+    view.ascii = true;
+    let detail_ascii = picture(&view, 80, 24);
+    assert!(
+        detail_ascii.is_ascii(),
+        "non-ASCII in model detail overlay\n{detail_ascii}"
+    );
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::Models;
+    }
+    let models_ascii = picture(&view, 80, 24);
+    assert!(
+        models_ascii.is_ascii(),
+        "non-ASCII in models list overlay\n{models_ascii}"
+    );
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::Providers;
+    }
+    view.ascii = false;
+
+    let compact = picture(&view, 40, 12);
+    assert!(compact.contains("Providers"), "{compact}");
+    assert!(compact.contains("OpenAI"), "{compact}");
+
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::Models;
+    }
+    let compact_models = picture(&view, 40, 12);
+    assert!(compact_models.contains("Models"), "{compact_models}");
+    assert!(compact_models.contains("gpt-5"), "{compact_models}");
+
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::ModelDetail;
+    }
+    let compact_detail = picture(&view, 40, 12);
+    assert!(compact_detail.contains("GPT-5"), "{compact_detail}");
+    assert!(compact_detail.contains("1,050,000"), "{compact_detail}");
+
+    if let Some(ep) = &mut view.endpoints {
+        ep.drill = crate::EndpointsDrill::Providers;
+    }
+
+    view.ascii = true;
+    view.offline = true;
+    let ascii = picture(&view, 80, 24);
+    assert!(ascii.is_ascii(), "non-ASCII in endpoints overlay\n{ascii}");
+    assert!(ascii.contains("offline"), "{ascii}");
 }
 
 #[test]

@@ -70,7 +70,7 @@ fn load_toggle_requires_confirmation_to_leave_a_regional_route() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("test.db");
     let args = Options::try_parse_from([
-        "test",
+        "wirepulse",
         "--offline",
         "--privacy",
         "--no-save",
@@ -109,7 +109,7 @@ fn load_prompt_never_enables_fallback_probes_or_starts_a_test() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("fallback.db");
     let args = Options::try_parse_from([
-        "speed",
+        "wirepulse",
         "--offline",
         "--fallback",
         "--db",
@@ -195,7 +195,6 @@ async fn rejected_writes_keep_the_last_saved_view() -> Result<()> {
     ])?;
     let mut app = App::open(Settings::load(&args)?)?;
     app.finish(Measurement::default(), true)?;
-    // Reopen read-only to force SQLite write failures even under a privileged user.
     app.db = History::preferences(&path)?;
     let previous_theme = app.view.theme;
     let previous_size = app.view.down_mb;
@@ -243,7 +242,7 @@ fn clear_includes_older_rows_and_preserves_preferences_and_later_writes() -> Res
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("history.db");
     let args = Options::try_parse_from([
-        "speed",
+        "wirepulse",
         "--offline",
         "--save",
         "--db",
@@ -317,5 +316,259 @@ fn privacy_applies_to_saved_data_and_delete_requires_confirmation() -> Result<()
     app.input(Key::Delete)?;
     app.input(Key::Enter)?;
     assert_eq!(history::read(&path, 1, false)?.0, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn endpoints_overlay_stays_zero_traffic_on_open_cycles_sets_and_respects_offline()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = dir.path().join("config.json");
+    let over_cap: Vec<String> = (0..(MAX_PROBE_TARGETS + 4))
+        .map(|i| format!("https://ep{i}.example.com/"))
+        .collect();
+    let cfg_body = serde_json::json!({
+        "probe_sets": {
+            "team": ["api.github.com", "https://api.github.com/"],
+            "large": over_cap
+        }
+    });
+    std::fs::write(&cfg, serde_json::to_string(&cfg_body)?)?;
+    let args = Options::try_parse_from([
+        "wirepulse",
+        "--offline",
+        "--no-save",
+        "--config",
+        cfg.to_str().ok_or("config path")?,
+    ])?;
+    let mut app = App::open(Settings::load(&args)?)?;
+    assert!(app.view.endpoints.is_none());
+
+    app.input(Key::Endpoints)?;
+    let ep = app
+        .view
+        .endpoints
+        .as_ref()
+        .ok_or("expected endpoints overlay")?;
+    assert_eq!(ep.set_name, "ai");
+    assert_eq!(ep.rows.len(), 7);
+    assert!(!ep.running);
+    assert!(app.active_probe.is_none());
+
+    // Offline probe trigger, harness sync, and hops toggle stay blocked with zero spawned tasks.
+    app.input(Key::Hops)?;
+    assert!(app.view.endpoints.as_ref().is_some_and(|e| !e.hops_enabled));
+    app.input(Key::Run)?;
+    assert!(app.active_probe.is_none());
+    assert!(app.view.endpoints.as_ref().is_some_and(|e| !e.running));
+    app.input(Key::Harness)?;
+    assert!(app.active_probe.is_none());
+    assert!(app.view.endpoints.as_ref().is_some_and(|e| !e.running));
+
+    // Set cycling (F/Tab): ai -> harness -> dev -> large (capped) -> team (deduplicated).
+    app.input(Key::Down)?;
+    assert_eq!(app.view.endpoints.as_ref().map(|e| e.cursor), Some(1));
+    app.input(Key::Tab)?;
+    assert_eq!(
+        app.view.endpoints.as_ref().map(|e| e.set_name.as_str()),
+        Some("harness")
+    );
+    app.input(Key::Tab)?;
+    assert_eq!(
+        app.view.endpoints.as_ref().map(|e| e.set_name.as_str()),
+        Some("dev")
+    );
+    app.input(Key::Tab)?;
+    assert_eq!(
+        app.view.endpoints.as_ref().map(|e| e.set_name.as_str()),
+        Some("large")
+    );
+    assert_eq!(
+        app.view.endpoints.as_ref().map(|e| e.rows.len()),
+        Some(MAX_PROBE_TARGETS)
+    );
+    app.input(Key::Tab)?;
+    assert_eq!(
+        app.view.endpoints.as_ref().map(|e| e.set_name.as_str()),
+        Some("team")
+    );
+    assert_eq!(app.view.endpoints.as_ref().map(|e| e.rows.len()), Some(1));
+
+    app.input(Key::Escape)?;
+    assert!(app.view.endpoints.is_none());
+
+    // Harness flag opens directly on "harness" set with zero startup or preview network calls.
+    let mut harness_app =
+        App::open_with_feed(Settings::load(&args)?, Vec::new(), Some(HarnessKind::Auto))?;
+    harness_app.input(Key::Endpoints)?;
+    assert_eq!(
+        harness_app
+            .view
+            .endpoints
+            .as_ref()
+            .map(|e| e.set_name.as_str()),
+        Some("harness")
+    );
+    assert!(harness_app.active_probe.is_none());
+
+    // Harness feed targets open first under "feed" preserving active flag, auth note, and models offline.
+    let feed = vec![
+        ProbeTarget::parse(
+            "https://api.openai.com/v1/models",
+            Some("OpenAI"),
+            ProbePolicy::default(),
+        )?
+        .with_harness_metadata(Some(true), vec!["gpt-5".into(), "o4-mini".into()])
+        .with_auth_note(Some("opencode · valid (35m)"))
+        .with_model_specs(vec![
+            wirepulse_core::ModelSpec {
+                id: "gpt-5".into(),
+                name: Some("GPT-5".into()),
+                context_window: Some(1_050_000),
+                max_output: Some(128_000),
+                cost: Some(wirepulse_core::ModelCost {
+                    input: Some(2.0),
+                    output: Some(10.0),
+                    cache_read: Some(0.1),
+                    cache_write: Some(2.5),
+                    ..wirepulse_core::ModelCost::default()
+                }),
+                reasoning: Some(true),
+                effort_levels: vec!["low".into(), "high".into(), "max".into()],
+                temperature: Some(false),
+                tool_call: Some(true),
+                structured_output: Some(true),
+                input_modalities: vec!["text".into(), "image".into()],
+                ..wirepulse_core::ModelSpec::default()
+            },
+            wirepulse_core::ModelSpec {
+                id: "o4-mini".into(),
+                context_window: Some(200_000),
+                ..wirepulse_core::ModelSpec::default()
+            },
+        ]),
+    ];
+    let mut feed_app = App::open_with_feed(Settings::load(&args)?, feed, None)?;
+    feed_app.input(Key::Endpoints)?;
+    let ep = feed_app
+        .view
+        .endpoints
+        .as_ref()
+        .ok_or("expected feed overlay")?;
+    assert_eq!(ep.set_name, "feed");
+    assert_eq!(ep.rows.len(), 1);
+    let first = ep.rows.first().ok_or("missing feed row")?;
+    assert_eq!(first.active, Some(true));
+    assert!(first.status.contains("active"));
+    assert!(first.models.contains("opencode · valid (35m)"));
+    assert!(first.models.contains("gpt-5"));
+    assert_eq!(first.model_rows.len(), 2);
+    assert!(feed_app.active_probe.is_none());
+
+    // Two-level drill-down: Providers -> Models (Enter) -> ModelDetail (Enter) -> Back -> Escape -> closed.
+    feed_app.input(Key::Enter)?;
+    assert_eq!(
+        feed_app.view.endpoints.as_ref().map(|e| e.drill),
+        Some(wirepulse_dashboard::EndpointsDrill::Models)
+    );
+    feed_app.input(Key::Down)?;
+    assert_eq!(
+        feed_app.view.endpoints.as_ref().map(|e| e.model_cursor),
+        Some(1)
+    );
+    feed_app.input(Key::Up)?;
+    feed_app.input(Key::Enter)?;
+    assert_eq!(
+        feed_app.view.endpoints.as_ref().map(|e| e.drill),
+        Some(wirepulse_dashboard::EndpointsDrill::ModelDetail)
+    );
+    feed_app.input(Key::Down)?;
+    assert_eq!(
+        feed_app
+            .view
+            .endpoints
+            .as_ref()
+            .map(|e| e.model_detail_offset),
+        Some(1)
+    );
+    feed_app.input(Key::Back)?;
+    assert_eq!(
+        feed_app.view.endpoints.as_ref().map(|e| e.drill),
+        Some(wirepulse_dashboard::EndpointsDrill::Models)
+    );
+    feed_app.input(Key::Escape)?;
+    assert_eq!(
+        feed_app.view.endpoints.as_ref().map(|e| e.drill),
+        Some(wirepulse_dashboard::EndpointsDrill::Providers)
+    );
+    feed_app.input(Key::Models)?;
+    assert_eq!(
+        feed_app.view.endpoints.as_ref().map(|e| e.drill),
+        Some(wirepulse_dashboard::EndpointsDrill::Models)
+    );
+    feed_app.input(Key::Back)?;
+    feed_app.input(Key::Escape)?;
+    assert!(feed_app.view.endpoints.is_none());
+
+    let sample_outcome = |code: u16, active: Option<bool>, note: Option<&str>| ProbeOutcome {
+        label: "OpenAI".into(),
+        target: "https://api.openai.com/v1/models".into(),
+        host: "api.openai.com".into(),
+        transport_ok: true,
+        http_status: Some(code),
+        status_class: Some(wirepulse_core::StatusClass::from_status(code)),
+        resolved_ip: Some("203.0.113.10".into()),
+        ip_family: Some("ipv4".into()),
+        http_version: Some("HTTP/1.1".into()),
+        dns_ms: Some(5.0),
+        tcp_ms: Some(12.0),
+        tls_ms: Some(18.0),
+        http_header_ms: Some(9.0),
+        cold_ms: Some(39.0),
+        warm_median_ms: Some(15.0),
+        median_ms: Some(15.0),
+        p95_ms: Some(17.0),
+        p99_ms: Some(18.0),
+        jitter_ms: Some(1.2),
+        samples: 3,
+        samples_total: 3,
+        loss_pct: 0.0,
+        reconnects: 0,
+        qos: wirepulse_core::compute_transport_qos(&wirepulse_core::QosInput {
+            transport_ok: true,
+            rtt_ms: Some(15.0),
+            p95_ms: Some(17.0),
+            jitter_ms: Some(1.2),
+            handshake_ms: Some(30.0),
+            loss_pct: 0.0,
+            reconnects: 0,
+        }),
+        hops: None,
+        active,
+        auth_note: note.map(ToOwned::to_owned),
+        models: vec!["gpt-5".into()],
+        model_specs: Vec::new(),
+        error_class: None,
+        error: None,
+    };
+    let row404 = App::outcome_to_row(&sample_outcome(404, None, None));
+    assert_eq!(row404.status, "Edge 404");
+    assert!(!row404.status.contains("not_found"));
+    assert!(row404.detail.contains("HTTP 404 edge reachable"));
+
+    let row401_active = App::outcome_to_row(&sample_outcome(
+        401,
+        Some(true),
+        Some("opencode · valid (35m)"),
+    ));
+    assert_eq!(row401_active.status, "Active · Auth 401");
+    assert!(row401_active.models.contains("opencode · valid (35m)"));
+
+    let row405_expired = App::outcome_to_row(&sample_outcome(
+        405,
+        Some(false),
+        Some("opencode · expired (15d ago)"),
+    ));
+    assert_eq!(row405_expired.status, "Expired · Edge 405");
     Ok(())
 }

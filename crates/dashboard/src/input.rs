@@ -10,6 +10,12 @@ use opentui_term_sys::{
 pub enum Key {
     Run,
     Routes,
+    Endpoints,
+    Harness,
+    Models,
+    Back,
+    Tab,
+    Hops,
     Insights,
     LoadedLatency,
     Size,
@@ -51,9 +57,15 @@ fn command(key: KeyEvent) -> Option<Key> {
         KeyCode::Home | KeyCode::Char('g') => Key::Home,
         KeyCode::End | KeyCode::Char('G') => Key::End,
         KeyCode::Enter => Key::Enter,
+        KeyCode::Char('b' | 'B') => Key::Back,
         KeyCode::Esc => Key::Escape,
         KeyCode::Char('r' | 'R') => Key::Run,
         KeyCode::Char('e' | 'E') => Key::Routes,
+        KeyCode::Char('n' | 'N') => Key::Endpoints,
+        KeyCode::Char('a' | 'A') => Key::Harness,
+        KeyCode::Char('m' | 'M') => Key::Models,
+        KeyCode::Char('f' | 'F' | ']') => Key::Tab,
+        KeyCode::Char('o' | 'O') => Key::Hops,
         KeyCode::Char('i' | 'I') => Key::Insights,
         KeyCode::Char('l' | 'L') => Key::LoadedLatency,
         KeyCode::Char('s' | 'S') => Key::Size,
@@ -150,7 +162,7 @@ mod tests {
     fn dispatches_bursts_in_order_and_distinguishes_interrupt() -> io::Result<()> {
         let mut input = Input::new()?;
         input.feed(
-            b"Rs\x1b[A\x1b[B\x1b[D\x1b[C\rqc\x03PdwWxXt?",
+            b"Rs\x1b[A\x1b[B\x1b[D\x1b[C\rqc\x03PdwWxXt?nambf]o",
             Instant::now(),
         );
         assert_eq!(
@@ -173,7 +185,14 @@ mod tests {
                 Key::Clear,
                 Key::Clear,
                 Key::Trends,
-                Key::Help
+                Key::Help,
+                Key::Endpoints,
+                Key::Harness,
+                Key::Models,
+                Key::Back,
+                Key::Tab,
+                Key::Tab,
+                Key::Hops
             ]
         );
         Ok(())

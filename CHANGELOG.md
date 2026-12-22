@@ -11,7 +11,17 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Single-resolve SSRF hardening:** WHATWG URL canonicalization via `reqwest::Url::parse`, full-answer DNS validation prior to IP-family filtering, fail-closed `PinnedResolver`, explicit `--allow-local` and `--allow-insecure-http` gates, unconditional blocking of link-local/cloud metadata ranges, and IPv4-policy unwrapping across embedded-IPv4 IPv6 prefixes (`::ffff:0:0/96`, SIIT, IPv4-compatible, NAT64, 6to4).
 - **Environment and dual-stack diagnostics (`wirepulse doctor --agent-env --dual-stack`):** Read-only audit of proxy environment variables, uppercase/lowercase conflicts, missing loopback `NO_PROXY` entries, and PEM/X.509 CA bundles with zero outbound traffic; ambient `proxy_env_present` on `doctor`, `support-summary`, and `probe`; local interface IPv4/IPv6/VPN inspection (`--dual-stack`); and opt-in `--loopback-port <PORT>` parity checks (`127.0.0.1` vs `::1`).
 - **UTC correlation, `http_step` NDJSON streaming, and explicit proxy/CA seam:** Added RFC 3339 millisecond UTC timestamps (`started_at_utc`, `finished_at_utc`, `ts_utc`), ephemeral `run_id`, closed `ErrorClass`, and redacted `http_step` streaming under `--ndjson --stream` for both `run` and `probe`. Added opt-in `--proxy`, `--use-env-proxy`, `--ca-cert`, and `--use-env-ca` while keeping `.no_proxy()` the default, refusing `--insecure`, resolving `NO_PROXY` per target URL to preserve SSRF pinning on bypassed hosts, validating PEM certificates with `rustls::RootCertStore::add`, and isolating `proxied: true` runs from direct history baselines.
+- **Transport quality score and tail latency:** `wirepulse probe` now accepts up to `30` samples per target (previously `10`) and reports `p95_ms`, `p99_ms`, `loss_pct`, `reconnects`, and a `0–100` `transport_qos` score with its band (`excellent`, `good`, `fair`, `poor`) and every contributing factor. The score covers network transport only, never model inference speed.
+- **Opt-in hop tracing (`--hops`):** Runs the operating system's `traceroute` or `tracert` against the resolved IP, with no shell, at most `20` hops, and a `12 s` limit per target. `--privacy` redacts hop IPs.
+- **Credential-free target feeds (`--targets-json <PATH|->`):** Reads providers and model details from a JSON file or stdin, capped at `512 KiB`. Input containing unknown fields, such as `api_key`, `token`, or `headers`, is rejected.
+- **Read-only harness discovery (`--harness auto|opencode|codex|claude`):** Lists providers and models by running each installed tool's own status and model-listing commands. It does not read credential files, and it runs nothing under `--offline` or `--dry-run`.
+- **Providers and Models view (`N`):** A dashboard overlay for probing provider endpoints on demand, with model lists and per-model details. Opening it sends no network traffic.
 - **Documentation:** Added and updated [guides/probes.md](guides/probes.md) and [guides/cli.md](guides/cli.md) covering phase-split probes, `doctor --agent-env`/`--dual-stack`, explicit proxy/CA flags, SSRF controls, and `ProbeGrant` SDK usage.
+
+### Changed
+
+- **`--preset ai` targets:** Probes each provider's `/models` route instead of the site root, and adds `api.x.ai`.
+- **Dashboard contrast:** Secondary text on selected rows and active metric cards now uses the primary text color.
 
 ## [1.0.0] - 2026-12-19
 

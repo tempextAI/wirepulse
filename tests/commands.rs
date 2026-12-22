@@ -137,7 +137,7 @@ fn probe_offline_dry_run_ssrf_and_loopback_behavior() -> TestResult {
     assert_eq!(dry_json["dry_run"], true);
     assert_eq!(dry_json["scope"], "edge_transport_only");
     assert_eq!(dry_json["measures_inference"], false);
-    assert_eq!(dry_json["targets"].as_array().map(Vec::len), Some(6));
+    assert_eq!(dry_json["targets"].as_array().map(Vec::len), Some(7));
     assert!(!db_dir.exists());
 
     // 2. Offline live probe is denied with exit code 3.
@@ -405,6 +405,182 @@ fn probe_offline_dry_run_ssrf_and_loopback_behavior() -> TestResult {
     assert_eq!(parse_json(&fail_sla)?["assertions"]["passed"], false);
 
     assert!(!db_dir.exists());
+    let _ = server.join();
+    Ok(())
+}
+
+#[test]
+fn probe_targets_json_stdin_hops_offline_and_qos_loopback() -> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir()?;
+
+    // 1. --count 30 is accepted; --count 31 is rejected; --hops dry-run records hops=true.
+    let count30 = run(
+        home.path(),
+        &[
+            "probe",
+            "--preset",
+            "dev",
+            "--count",
+            "30",
+            "--hops",
+            "--offline",
+            "--dry-run",
+            "--json",
+        ],
+    )?;
+    assert!(count30.status.success());
+    let dry_val: Value = serde_json::from_slice(&count30.stdout)?;
+    assert_eq!(dry_val["samples_per_target"], 30);
+    assert_eq!(dry_val["hops"], true);
+
+    let count31 = run(
+        home.path(),
+        &[
+            "probe",
+            "--preset",
+            "dev",
+            "--count",
+            "31",
+            "--offline",
+            "--dry-run",
+        ],
+    )?;
+    assert_eq!(count31.status.code(), Some(2));
+
+    // 2. --hops and --harness under --offline without --dry-run are denied with exit 3.
+    let offline_hops = run(
+        home.path(),
+        &["probe", "--preset", "dev", "--hops", "--offline", "--json"],
+    )?;
+    assert_eq!(offline_hops.status.code(), Some(3));
+    let offline_harness = run(
+        home.path(),
+        &["probe", "--harness", "auto", "--offline", "--json"],
+    )?;
+    assert_eq!(offline_harness.status.code(), Some(3));
+    let dry_harness = run(
+        home.path(),
+        &[
+            "probe",
+            "--harness",
+            "auto",
+            "--offline",
+            "--dry-run",
+            "--json",
+        ],
+    )?;
+    assert_eq!(dry_harness.status.code(), Some(0));
+    let dry_doc: Value = serde_json::from_slice(&dry_harness.stdout)?;
+    assert_eq!(dry_doc["dry_run"], true);
+    assert_eq!(dry_doc["harness"], "auto");
+    assert_eq!(
+        run(home.path(), &["history", "--harness", "auto", "--offline"])?
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // 3. --targets-json rejects unknown credential fields and incompatible commands immediately.
+    assert_eq!(
+        run(home.path(), &["--targets-json", "-", "--offline"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &["history", "--targets-json", "providers.json", "--offline"]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    let bad_feed = home.path().join("bad-feed.json");
+    std::fs::write(
+        &bad_feed,
+        r#"[{"label":"OpenAI","url":"https://api.openai.com/","api_key":"sk-forbid"}]"#,
+    )?;
+    let bad_out = run(
+        home.path(),
+        &[
+            "probe",
+            "--targets-json",
+            bad_feed.to_str().ok_or("bad feed path")?,
+            "--offline",
+            "--dry-run",
+        ],
+    )?;
+    assert_eq!(bad_out.status.code(), Some(2));
+
+    // 4. Stdin --targets-json - feeds credential-free provider metadata into loopback probe with QoS.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0_u8; 1024];
+            for _ in 0..4 {
+                if stream.read(&mut buf).unwrap_or(0) == 0 {
+                    break;
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let feed_json = format!(
+        r#"{{"providers":[{{"label":"HarnessAPI","url":"http://127.0.0.1:{port}/","active":true,"models":["gpt-5","o4-mini"]}}]}}"#
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "probe",
+            "--targets-json",
+            "-",
+            "--allow-local",
+            "--allow-insecure-http",
+            "--count",
+            "4",
+            "--ipv4",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(feed_json.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "stdin probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout)?;
+    let r0 = &parsed["results"][0];
+    assert_eq!(r0["label"], "HarnessAPI");
+    assert_eq!(r0["transport_ok"], true);
+    assert_eq!(r0["http_status"], 401);
+    assert_eq!(r0["active"], true);
+    assert_eq!(r0["models"], serde_json::json!(["gpt-5", "o4-mini"]));
+    assert_eq!(r0["samples"], 4);
+    assert_eq!(r0["samples_total"], 4);
+    assert_eq!(r0["loss_pct"], 0.0);
+    assert!(r0["p95_ms"].is_number());
+    assert!(r0["p99_ms"].is_number());
+    assert!(r0["qos"]["score"].as_u64().is_some_and(|s| s >= 80));
+    assert_eq!(r0["qos"]["factors"]["scope"], "transport_only");
+
     let _ = server.join();
     Ok(())
 }

@@ -7,7 +7,9 @@
 use crate::{
     IpFamily, classify_reqwest_error as classify_engine_reqwest_error, client_for_transport_proxy,
     events::{ErrorClass, EventEmitter, EventSink, StepRecord, now_utc_rfc3339_ms},
-    transport::{TransportConfig, ValidatedTransport},
+    hops::{HopTrace, redact_hop_trace, trace_hops},
+    qos::{QosInput, TransportQos, compute_transport_qos},
+    transport::{ProxyMode, TransportConfig, ValidatedTransport},
 };
 use http::{Method, Request, Version as HttpVersion, header};
 use http_body_util::Empty;
@@ -22,8 +24,17 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 pub const MAX_PROBE_TARGETS: usize = 16;
-pub const MAX_PROBE_SAMPLES: u8 = 10;
+pub const MAX_PROBE_SAMPLES: u8 = 30;
 pub const DEFAULT_PROBE_SAMPLES: u8 = 3;
+/// Maximum sanitized model IDs retained per target from a credential-free harness feed.
+pub const MAX_TARGET_MODELS: usize = 64;
+const MAX_MODEL_NAME_CHARS: usize = 128;
+const MAX_LABEL_CHARS: usize = 48;
+const MAX_AUTH_NOTE_CHARS: usize = 80;
+const MAX_DESCRIPTION_CHARS: usize = 240;
+const MAX_EFFORT_LEVELS: usize = 12;
+const MAX_MODALITIES: usize = 8;
+const MAX_COMPAT_FLAGS: usize = 12;
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Curated, transparent target groups inspectable offline with `--dry-run`.
@@ -48,15 +59,16 @@ impl ProbePreset {
     pub const fn targets(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Ai => &[
-                ("Anthropic", "https://api.anthropic.com/"),
-                ("OpenAI", "https://api.openai.com/"),
+                ("Anthropic", "https://api.anthropic.com/v1/models"),
+                ("OpenAI", "https://api.openai.com/v1/models"),
                 (
                     "Google Gemini",
-                    "https://generativelanguage.googleapis.com/",
+                    "https://generativelanguage.googleapis.com/v1beta/models",
                 ),
-                ("Groq", "https://api.groq.com/"),
-                ("Mistral", "https://api.mistral.ai/"),
-                ("OpenRouter", "https://openrouter.ai/"),
+                ("Groq", "https://api.groq.com/openai/v1/models"),
+                ("Mistral", "https://api.mistral.ai/v1/models"),
+                ("OpenRouter", "https://openrouter.ai/api/v1/models"),
+                ("xAI", "https://api.x.ai/v1/models"),
             ],
             Self::Dev => &[
                 ("GitHub API", "https://api.github.com/"),
@@ -75,14 +87,200 @@ pub struct ProbePolicy {
     pub allow_insecure_http: bool,
 }
 
+/// Optional per-1M-token USD pricing metadata for a model.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelCost {
+    /// USD per 1M input tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<f64>,
+    /// USD per 1M output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<f64>,
+    /// USD per 1M cached-input read tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// USD per 1M prompt-cache write tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+    /// Optional high-context tier threshold in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_threshold_tokens: Option<u64>,
+    /// Optional high-context tier USD/1M input rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_input: Option<f64>,
+    /// Optional high-context tier USD/1M output rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_output: Option<f64>,
+}
+
+impl ModelCost {
+    fn clean_rate(v: Option<f64>) -> Option<f64> {
+        v.filter(|n| n.is_finite() && *n >= 0.0 && *n <= 100_000.0)
+            .map(|n| if n == 0.0 { 0.0 } else { n })
+    }
+
+    pub fn sanitized(self) -> Option<Self> {
+        let cleaned = Self {
+            input: Self::clean_rate(self.input),
+            output: Self::clean_rate(self.output),
+            cache_read: Self::clean_rate(self.cache_read),
+            cache_write: Self::clean_rate(self.cache_write),
+            tier_threshold_tokens: self.tier_threshold_tokens.filter(|t| *t > 0),
+            tier_input: Self::clean_rate(self.tier_input),
+            tier_output: Self::clean_rate(self.tier_output),
+        };
+        if cleaned.input.is_some()
+            || cleaned.output.is_some()
+            || cleaned.cache_read.is_some()
+            || cleaned.cache_write.is_some()
+            || cleaned.tier_input.is_some()
+            || cleaned.tier_output.is_some()
+        {
+            Some(cleaned)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sanitized, credential-free metadata for one model exposed by a provider.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ModelCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_toggle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_weights: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_cutoff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compat_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+fn clean_opt(raw: Option<String>, max_chars: usize) -> Option<String> {
+    raw.map(|s| sanitize_display_text(&s, max_chars))
+        .filter(|s| !s.is_empty())
+}
+
+fn clean_list(items: Vec<String>, max_items: usize, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len().min(max_items));
+    for item in items {
+        let s = sanitize_display_text(&item, max_chars);
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+            if out.len() >= max_items {
+                break;
+            }
+        }
+    }
+    out
+}
+
+impl ModelSpec {
+    pub fn sanitized(self) -> Option<Self> {
+        let id = sanitize_display_text(&self.id, MAX_MODEL_NAME_CHARS);
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id,
+            name: clean_opt(self.name, MAX_MODEL_NAME_CHARS),
+            family: clean_opt(self.family, MAX_LABEL_CHARS),
+            api: clean_opt(self.api, MAX_LABEL_CHARS),
+            description: clean_opt(self.description, MAX_DESCRIPTION_CHARS),
+            context_window: self.context_window.filter(|v| *v > 0),
+            max_output: self.max_output.filter(|v| *v > 0),
+            cost: self.cost.and_then(ModelCost::sanitized),
+            reasoning: self.reasoning,
+            effort_levels: clean_list(self.effort_levels, MAX_EFFORT_LEVELS, 24),
+            reasoning_toggle: self.reasoning_toggle,
+            temperature: self.temperature,
+            tool_call: self.tool_call,
+            structured_output: self.structured_output,
+            attachment: self.attachment,
+            open_weights: self.open_weights,
+            input_modalities: clean_list(self.input_modalities, MAX_MODALITIES, 20),
+            output_modalities: clean_list(self.output_modalities, MAX_MODALITIES, 20),
+            knowledge_cutoff: clean_opt(self.knowledge_cutoff, 24),
+            release_date: clean_opt(self.release_date, 24),
+            compat_flags: clean_list(self.compat_flags, MAX_COMPAT_FLAGS, 40),
+            source: clean_opt(self.source, MAX_AUTH_NOTE_CHARS),
+        })
+    }
+}
+
 /// Validated probe destination. Never embeds credentials, queries, or fragments.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeTarget {
     pub label: String,
     pub url: String,
     pub host: String,
     pub port: u16,
     pub https: bool,
+    /// Optional auth/active status supplied by an external calling harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// Optional sanitized auth/harness provenance note (never holds secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_note: Option<String>,
+    /// Optional sanitized model identifiers supplied by an external calling harness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Optional sanitized rich model specs (context, costs, settable parameters).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_specs: Vec<ModelSpec>,
+}
+
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    filtered.trim().chars().take(max_chars).collect()
 }
 
 impl ProbeTarget {
@@ -178,8 +376,9 @@ impl ProbeTarget {
 
         let url = parsed.as_str().to_owned();
         let display_label = label
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(|| host.clone(), ToOwned::to_owned);
+            .map(|s| sanitize_display_text(s, MAX_LABEL_CHARS))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| host.clone());
 
         Ok(Self {
             label: display_label,
@@ -187,7 +386,58 @@ impl ProbeTarget {
             host,
             port,
             https,
+            active: None,
+            auth_note: None,
+            models: Vec::new(),
+            model_specs: Vec::new(),
         })
+    }
+
+    /// Attach sanitized, credential-free harness metadata (`active` status and
+    /// applicable model IDs) from a calling harness feed.
+    pub fn with_harness_metadata(mut self, active: Option<bool>, models: Vec<String>) -> Self {
+        self.active = active;
+        let mut clean = Vec::with_capacity(models.len().min(MAX_TARGET_MODELS));
+        for item in models {
+            let s = sanitize_display_text(&item, MAX_MODEL_NAME_CHARS);
+            if !s.is_empty() && !clean.contains(&s) {
+                clean.push(s);
+                if clean.len() >= MAX_TARGET_MODELS {
+                    break;
+                }
+            }
+        }
+        self.models = clean;
+        self
+    }
+
+    /// Attach a sanitized, credential-free harness provenance note.
+    pub fn with_auth_note(mut self, note: Option<&str>) -> Self {
+        self.auth_note = note
+            .map(|raw| sanitize_display_text(raw, MAX_AUTH_NOTE_CHARS))
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Attach sanitized rich model metadata (costs, context limits, settable
+    /// parameters) capped at [`MAX_TARGET_MODELS`].
+    pub fn with_model_specs(mut self, specs: Vec<ModelSpec>) -> Self {
+        let mut clean = Vec::with_capacity(specs.len().min(MAX_TARGET_MODELS));
+        for spec in specs {
+            if let Some(s) = spec.sanitized()
+                && !clean.iter().any(|existing: &ModelSpec| existing.id == s.id)
+            {
+                if self.models.len() < MAX_TARGET_MODELS && !self.models.contains(&s.id) {
+                    self.models.push(s.id.clone());
+                }
+                clean.push(s);
+                if clean.len() >= MAX_TARGET_MODELS {
+                    break;
+                }
+            }
+        }
+        self.model_specs = clean;
+        self
     }
 }
 
@@ -344,6 +594,37 @@ impl StatusClass {
             Self::ServerError => "server_error",
         }
     }
+
+    /// Human-readable edge transport status label distinguishing reachable API
+    /// edges (`OK 200`, `Auth 401`, `Edge 404`) from server errors (`Srv 502`).
+    pub fn edge_label(self, code: u16) -> String {
+        match self {
+            Self::Informational => format!("Info {code}"),
+            Self::Ok => format!("OK {code}"),
+            Self::Redirect => format!("Redir {code}"),
+            Self::AuthRequired | Self::Forbidden => format!("Auth {code}"),
+            Self::NotFound | Self::MethodNotAllowed | Self::ClientError => {
+                format!("Edge {code}")
+            }
+            Self::ServerError => format!("Srv {code}"),
+        }
+    }
+
+    /// Concise detail-line explanation of an unauthenticated HEAD edge status.
+    pub fn edge_detail_note(self, code: u16) -> String {
+        match self {
+            Self::Informational => format!("HTTP {code}"),
+            Self::Ok => format!("HTTP {code} OK"),
+            Self::Redirect => format!("HTTP {code} redirect"),
+            Self::AuthRequired | Self::Forbidden => {
+                format!("HTTP {code} route verified (unauth HEAD)")
+            }
+            Self::NotFound | Self::MethodNotAllowed | Self::ClientError => {
+                format!("HTTP {code} edge reachable (unauth HEAD)")
+            }
+            Self::ServerError => format!("HTTP {code} server error"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -405,8 +686,29 @@ pub struct ProbeOutcome {
     pub cold_ms: Option<f64>,
     pub warm_median_ms: Option<f64>,
     pub median_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<f64>,
     pub jitter_ms: Option<f64>,
     pub samples: u8,
+    #[serde(default)]
+    pub samples_total: u8,
+    #[serde(default)]
+    pub loss_pct: f64,
+    #[serde(default)]
+    pub reconnects: u8,
+    pub qos: TransportQos,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<HopTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_specs: Vec<ModelSpec>,
     pub error_class: Option<ProbeErrorClass>,
     pub error: Option<String>,
 }
@@ -414,6 +716,9 @@ pub struct ProbeOutcome {
 impl ProbeOutcome {
     pub fn redact(&mut self) {
         self.resolved_ip = None;
+        if let Some(trace) = &mut self.hops {
+            redact_hop_trace(trace);
+        }
     }
 
     /// Preferred latency metric for SLA checks: warm keep-alive median when
@@ -454,8 +759,19 @@ impl ProbeOutcome {
             cold_ms: None,
             warm_median_ms: None,
             median_ms: None,
+            p95_ms: None,
+            p99_ms: None,
             jitter_ms: None,
             samples: 0,
+            samples_total: 1,
+            loss_pct: 100.0,
+            reconnects: 0,
+            qos: compute_transport_qos(&QosInput::default()),
+            hops: None,
+            active: target.active,
+            auth_note: target.auth_note.clone(),
+            models: target.models.clone(),
+            model_specs: target.model_specs.clone(),
             error_class: Some(class),
             error: Some(msg.into()),
         }
@@ -497,6 +813,27 @@ fn probe_median(samples: &[f64]) -> Option<f64> {
     let upper = sorted.get(len / 2)?;
     let lower = sorted.get((len.saturating_sub(1)) / 2)?;
     Some(round1((lower + upper) / 2.0))
+}
+
+/// Nearest-rank percentile (`pct` in `1..=100`) rounded to 0.1 ms.
+fn probe_percentile(samples: &[f64], pct: usize) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let len = sorted.len();
+    let rank = (len.saturating_mul(pct)).div_ceil(100);
+    let idx = rank.saturating_sub(1).min(len.saturating_sub(1));
+    sorted.get(idx).copied().map(round1)
+}
+
+fn compute_loss_pct(completed: u8, attempted: u8) -> f64 {
+    if attempted == 0 {
+        return 100.0;
+    }
+    let lost = attempted.saturating_sub(completed);
+    round1((f64::from(lost) / f64::from(attempted)) * 100.0)
 }
 
 fn mean_jitter(samples: &[f64]) -> Option<f64> {
@@ -944,141 +1281,72 @@ async fn probe_direct(
     let mut http_status = Some(first_status);
     let mut http_version = Some(first_version);
     let mut conn = active.conn;
+    let mut reconnects: u8 = 0;
+    let mut attempted: u8 = 1;
+    let mut consecutive_failures: u8 = 0;
 
     for _ in 1..samples {
+        attempted = attempted.saturating_add(1);
         let ready = tokio::time::timeout(SAMPLE_TIMEOUT, conn.sender.ready())
             .await
             .is_ok_and(|res| res.is_ok());
-        if !ready {
+        let step_result = if !ready {
             // Peer closed keep-alive socket; reconnect cleanly to the pinned IP.
-            let redial_start = Instant::now();
-            match dial_direct_http1(target, pinned, tls_config.clone()).await {
-                Ok(dialed) => {
-                    conn = dialed.conn;
-                    match send_head_once(&mut conn.sender, target).await {
-                        Ok((status, version, hdr_ms)) => {
-                            let sample_ms =
-                                dialed.tcp_ms_raw + dialed.tls_ms_raw.unwrap_or(0.0) + hdr_ms;
-                            http_status = Some(status);
-                            http_version = Some(version);
-                            events.emit(StepRecord {
-                                phase: "probe",
-                                method: "HEAD",
-                                host: &target.host,
-                                http_status: Some(status),
-                                bytes: 0,
-                                duration: Duration::from_secs_f64(sample_ms / 1000.0),
-                                error_class: None,
-                            });
-                            all_ms.push(sample_ms);
-                        }
-                        Err((class, _)) => {
-                            events.emit(StepRecord {
-                                phase: "probe",
-                                method: "HEAD",
-                                host: &target.host,
-                                http_status: None,
-                                bytes: 0,
-                                duration: redial_start.elapsed(),
-                                error_class: Some(class.to_error_class()),
-                            });
-                            break;
-                        }
-                    }
+            redial_and_send(target, pinned, tls_config.clone(), &mut conn, events)
+                .await
+                .inspect(|_| {
+                    reconnects = reconnects.saturating_add(1);
+                })
+        } else {
+            let warm_start = Instant::now();
+            match send_head_once(&mut conn.sender, target).await {
+                Ok((status, version, warm_ms)) => {
+                    events.emit(StepRecord {
+                        phase: "probe",
+                        method: "HEAD",
+                        host: &target.host,
+                        http_status: Some(status),
+                        bytes: 0,
+                        duration: Duration::from_secs_f64(warm_ms / 1000.0),
+                        error_class: None,
+                    });
+                    Ok((status, version, warm_ms))
                 }
-                Err(fail) => {
+                Err((ProbeErrorClass::Transport, _)) => {
+                    // Handle keep-alive close race after ready() by reconnecting once to pinned IP.
+                    redial_and_send(target, pinned, tls_config.clone(), &mut conn, events)
+                        .await
+                        .inspect(|_| {
+                            reconnects = reconnects.saturating_add(1);
+                        })
+                }
+                Err((class, _)) => {
                     events.emit(StepRecord {
                         phase: "probe",
                         method: "HEAD",
                         host: &target.host,
                         http_status: None,
                         bytes: 0,
-                        duration: redial_start.elapsed(),
-                        error_class: Some(fail.class.to_error_class()),
+                        duration: warm_start.elapsed(),
+                        error_class: Some(class.to_error_class()),
                     });
-                    break;
+                    Err(())
                 }
             }
-            continue;
-        }
+        };
 
-        let warm_start = Instant::now();
-        match send_head_once(&mut conn.sender, target).await {
-            Ok((status, version, warm_ms)) => {
+        match step_result {
+            Ok((status, version, sample_ms)) => {
                 http_status = Some(status);
                 http_version = Some(version);
-                events.emit(StepRecord {
-                    phase: "probe",
-                    method: "HEAD",
-                    host: &target.host,
-                    http_status: Some(status),
-                    bytes: 0,
-                    duration: Duration::from_secs_f64(warm_ms / 1000.0),
-                    error_class: None,
-                });
-                all_ms.push(warm_ms);
+                all_ms.push(sample_ms);
+                consecutive_failures = 0;
             }
-            Err((ProbeErrorClass::Transport, _)) => {
-                // Handle keep-alive close race after ready() by reconnecting once to pinned IP.
-                match dial_direct_http1(target, pinned, tls_config.clone()).await {
-                    Ok(dialed) => {
-                        conn = dialed.conn;
-                        match send_head_once(&mut conn.sender, target).await {
-                            Ok((status, version, hdr_ms)) => {
-                                let sample_ms =
-                                    dialed.tcp_ms_raw + dialed.tls_ms_raw.unwrap_or(0.0) + hdr_ms;
-                                http_status = Some(status);
-                                http_version = Some(version);
-                                events.emit(StepRecord {
-                                    phase: "probe",
-                                    method: "HEAD",
-                                    host: &target.host,
-                                    http_status: Some(status),
-                                    bytes: 0,
-                                    duration: Duration::from_secs_f64(sample_ms / 1000.0),
-                                    error_class: None,
-                                });
-                                all_ms.push(sample_ms);
-                            }
-                            Err((class, _)) => {
-                                events.emit(StepRecord {
-                                    phase: "probe",
-                                    method: "HEAD",
-                                    host: &target.host,
-                                    http_status: None,
-                                    bytes: 0,
-                                    duration: warm_start.elapsed(),
-                                    error_class: Some(class.to_error_class()),
-                                });
-                                break;
-                            }
-                        }
-                    }
-                    Err(fail) => {
-                        events.emit(StepRecord {
-                            phase: "probe",
-                            method: "HEAD",
-                            host: &target.host,
-                            http_status: None,
-                            bytes: 0,
-                            duration: warm_start.elapsed(),
-                            error_class: Some(fail.class.to_error_class()),
-                        });
-                        break;
-                    }
+            Err(()) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 3 {
+                    break;
                 }
-            }
-            Err((class, _)) => {
-                events.emit(StepRecord {
-                    phase: "probe",
-                    method: "HEAD",
-                    host: &target.host,
-                    http_status: None,
-                    bytes: 0,
-                    duration: warm_start.elapsed(),
-                    error_class: Some(class.to_error_class()),
-                });
-                break;
             }
         }
     }
@@ -1088,8 +1356,30 @@ async fn probe_direct(
     let warm_slice = all_ms.get(1..).unwrap_or(&[]);
     let warm_median_ms = probe_median(warm_slice);
     let median_ms = probe_median(&all_ms);
+    let tail_slice = if warm_slice.is_empty() {
+        all_ms.as_slice()
+    } else {
+        warm_slice
+    };
+    let p95_ms = probe_percentile(tail_slice, 95);
+    let p99_ms = probe_percentile(tail_slice, 99);
     let jitter_ms = mean_jitter(warm_slice);
     let completed = u8::try_from(all_ms.len()).unwrap_or(samples);
+    let loss_pct = compute_loss_pct(completed, attempted);
+    let handshake_ms = match (tcp_ms, tls_ms) {
+        (Some(tcp), Some(tls)) => Some(round1(tcp + tls)),
+        (Some(tcp), None) => Some(tcp),
+        _ => cold_ms,
+    };
+    let qos = compute_transport_qos(&QosInput {
+        transport_ok: true,
+        rtt_ms: warm_median_ms.or(median_ms).or(cold_ms),
+        p95_ms,
+        jitter_ms,
+        handshake_ms,
+        loss_pct,
+        reconnects,
+    });
 
     ProbeOutcome {
         label: target.label.clone(),
@@ -1111,10 +1401,75 @@ async fn probe_direct(
         cold_ms,
         warm_median_ms,
         median_ms,
+        p95_ms,
+        p99_ms,
         jitter_ms,
         samples: completed,
+        samples_total: attempted,
+        loss_pct,
+        reconnects,
+        qos,
+        hops: None,
+        active: target.active,
+        auth_note: target.auth_note.clone(),
+        models: target.models.clone(),
+        model_specs: target.model_specs.clone(),
         error_class: None,
         error: None,
+    }
+}
+
+async fn redial_and_send(
+    target: &ProbeTarget,
+    pinned: SocketAddr,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    conn: &mut DirectConn,
+    events: &EventEmitter,
+) -> Result<(u16, &'static str, f64), ()> {
+    let redial_start = Instant::now();
+    match dial_direct_http1(target, pinned, tls_config).await {
+        Ok(dialed) => {
+            *conn = dialed.conn;
+            match send_head_once(&mut conn.sender, target).await {
+                Ok((status, version, hdr_ms)) => {
+                    let sample_ms = dialed.tcp_ms_raw + dialed.tls_ms_raw.unwrap_or(0.0) + hdr_ms;
+                    events.emit(StepRecord {
+                        phase: "probe",
+                        method: "HEAD",
+                        host: &target.host,
+                        http_status: Some(status),
+                        bytes: 0,
+                        duration: Duration::from_secs_f64(sample_ms / 1000.0),
+                        error_class: None,
+                    });
+                    Ok((status, version, sample_ms))
+                }
+                Err((class, _)) => {
+                    events.emit(StepRecord {
+                        phase: "probe",
+                        method: "HEAD",
+                        host: &target.host,
+                        http_status: None,
+                        bytes: 0,
+                        duration: redial_start.elapsed(),
+                        error_class: Some(class.to_error_class()),
+                    });
+                    Err(())
+                }
+            }
+        }
+        Err(fail) => {
+            events.emit(StepRecord {
+                phase: "probe",
+                method: "HEAD",
+                host: &target.host,
+                http_status: None,
+                bytes: 0,
+                duration: redial_start.elapsed(),
+                error_class: Some(fail.class.to_error_class()),
+            });
+            Err(())
+        }
     }
 }
 
@@ -1158,8 +1513,11 @@ async fn probe_proxied(
     let mut all_ms: Vec<f64> = Vec::with_capacity(usize::from(samples));
     let mut http_status: Option<u16> = None;
     let mut http_version: Option<&'static str> = None;
+    let mut attempted: u8 = 0;
+    let mut consecutive_failures: u8 = 0;
 
     for _ in 0..samples {
+        attempted = attempted.saturating_add(1);
         let start = Instant::now();
         match client
             .head(&target.url)
@@ -1207,6 +1565,7 @@ async fn probe_proxied(
                     error_class: None,
                 });
                 all_ms.push(elapsed.as_secs_f64() * 1000.0);
+                consecutive_failures = 0;
             }
             Err(err) => {
                 let (class, msg) = classify_probe_reqwest_error(&err, true);
@@ -1222,7 +1581,10 @@ async fn probe_proxied(
                 if all_ms.is_empty() {
                     return ProbeOutcome::failed(target, None, None, None, None, class, msg);
                 }
-                break;
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 3 {
+                    break;
+                }
             }
         }
     }
@@ -1231,8 +1593,25 @@ async fn probe_proxied(
     let warm_slice = all_ms.get(1..).unwrap_or(&[]);
     let warm_median_ms = probe_median(warm_slice);
     let median_ms = probe_median(&all_ms);
+    let tail_slice = if warm_slice.is_empty() {
+        all_ms.as_slice()
+    } else {
+        warm_slice
+    };
+    let p95_ms = probe_percentile(tail_slice, 95);
+    let p99_ms = probe_percentile(tail_slice, 99);
     let jitter_ms = mean_jitter(warm_slice);
     let completed = u8::try_from(all_ms.len()).unwrap_or(samples);
+    let loss_pct = compute_loss_pct(completed, attempted);
+    let qos = compute_transport_qos(&QosInput {
+        transport_ok: true,
+        rtt_ms: warm_median_ms.or(median_ms).or(cold_ms),
+        p95_ms,
+        jitter_ms,
+        handshake_ms: cold_ms,
+        loss_pct,
+        reconnects: 0,
+    });
 
     ProbeOutcome {
         label: target.label.clone(),
@@ -1251,8 +1630,19 @@ async fn probe_proxied(
         cold_ms,
         warm_median_ms,
         median_ms,
+        p95_ms,
+        p99_ms,
         jitter_ms,
         samples: completed,
+        samples_total: attempted,
+        loss_pct,
+        reconnects: 0,
+        qos,
+        hops: None,
+        active: target.active,
+        auth_note: target.auth_note.clone(),
+        models: target.models.clone(),
+        model_specs: target.model_specs.clone(),
         error_class: None,
         error: None,
     }
@@ -1267,6 +1657,7 @@ pub struct ProbeOptions {
     pub events: Option<EventSink>,
     pub run_id: Option<String>,
     pub privacy: bool,
+    pub with_hops: bool,
 }
 
 /// Run bounded sequential edge transport probes for the requested targets.
@@ -1312,10 +1703,16 @@ pub(crate) async fn run_probes_with_options_and_env(
         events,
         run_id,
         privacy,
+        with_hops,
     } = options;
     let clamped_samples = samples.clamp(1, MAX_PROBE_SAMPLES);
     let started_at_utc = now_utc_rfc3339_ms();
     let ambient_proxy = crate::env_diag::proxy_env_present_in(env_vars);
+    let fallback_proxied = match &transport.proxy {
+        ProxyMode::None => false,
+        ProxyMode::Explicit(_) => true,
+        ProxyMode::Environment => ambient_proxy,
+    };
 
     let validated = match transport.validate_with_env(env_vars) {
         Ok(v) => v,
@@ -1333,7 +1730,7 @@ pub(crate) async fn run_probes_with_options_and_env(
                 samples_per_target: clamped_samples,
                 started_at_utc,
                 finished_at_utc: now_utc_rfc3339_ms(),
-                proxied: transport.is_proxied(),
+                proxied: fallback_proxied,
                 proxy_env_present: ambient_proxy,
                 results,
             };
@@ -1396,7 +1793,7 @@ pub(crate) async fn run_probes_with_options_and_env(
                     }
                 }
             }
-            probe_direct(
+            let mut outcome = probe_direct(
                 target,
                 clamped_samples,
                 ip_family,
@@ -1404,7 +1801,20 @@ pub(crate) async fn run_probes_with_options_and_env(
                 tls_cfg.clone(),
                 &direct_emitter,
             )
-            .await
+            .await;
+            if with_hops
+                && outcome.transport_ok
+                && let Some(pinned_ip) = outcome
+                    .resolved_ip
+                    .as_deref()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+            {
+                outcome.hops = trace_hops(pinned_ip, privacy).await;
+            }
+            if privacy {
+                outcome.redact();
+            }
+            outcome
         };
         results.push(outcome);
     }
@@ -1928,6 +2338,7 @@ mod tests {
                 events: Some(ev_tx),
                 run_id: Some("1122334455667788".into()),
                 privacy: false,
+                with_hops: false,
             },
         )
         .await;
@@ -1943,7 +2354,13 @@ mod tests {
         assert!(ok.http_header_ms.is_some());
         assert!(ok.cold_ms.is_some());
         assert!(ok.warm_median_ms.is_some());
+        assert!(ok.p95_ms.is_some());
+        assert!(ok.p99_ms.is_some());
         assert_eq!(ok.samples, 3);
+        assert_eq!(ok.samples_total, 3);
+        assert_eq!(ok.loss_pct, 0.0);
+        assert!(ok.qos.score > 0);
+        assert_eq!(ok.qos.factors.scope, "transport_only");
         assert!(ok.effective_ping_ms().is_some());
 
         const MAX_TEST_EVENTS: usize = 32;
@@ -2025,6 +2442,7 @@ mod tests {
                 events: Some(ev_tx),
                 run_id: Some("deadbeef00112233".into()),
                 privacy: true,
+                with_hops: false,
             },
         )
         .await;
@@ -2065,6 +2483,7 @@ mod tests {
                 events: None,
                 run_id: None,
                 privacy: false,
+                with_hops: false,
             },
         )
         .await;
@@ -2104,6 +2523,7 @@ mod tests {
                 events: None,
                 run_id: None,
                 privacy: false,
+                with_hops: false,
             },
             &env_bypass,
         )
@@ -2136,6 +2556,99 @@ mod tests {
         );
 
         proxy_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn percentiles_harness_metadata_sanitization_and_hop_redaction_stay_bounded()
+    -> Result<(), String> {
+        assert!(
+            ProbePreset::Ai
+                .targets()
+                .iter()
+                .any(|&(label, url)| label == "xAI" && url == "https://api.x.ai/v1/models")
+        );
+        assert_eq!(probe_percentile(&[], 95), None);
+        assert_eq!(
+            probe_percentile(&[10.0, 20.0, 30.0, 40.0, 50.0], 95),
+            Some(50.0)
+        );
+        assert_eq!(probe_percentile(&[5.0, 10.0, 15.0, 20.0], 50), Some(10.0));
+        assert_eq!(compute_loss_pct(0, 0), 100.0);
+        assert_eq!(compute_loss_pct(3, 4), 25.0);
+
+        let policy = ProbePolicy::default();
+        let mut raw_models = vec![
+            "gpt-5\u{202e}\n".to_owned(),
+            "gpt-5".to_owned(),
+            "\u{202e}   \u{202e}".to_owned(),
+            "\u{061c}\u{2028}  \u{2029}".to_owned(),
+            "   ".to_owned(),
+        ];
+        for i in 0..(MAX_TARGET_MODELS + 8) {
+            raw_models.push(format!("model-{i:03}"));
+        }
+        let blank_label = ProbeTarget::parse(
+            "https://api.openai.com/",
+            Some("\u{202e}   \u{061c}"),
+            policy,
+        )?;
+        assert_eq!(blank_label.label, "api.openai.com");
+        let target = ProbeTarget::parse("https://api.openai.com/", Some("OpenAI\u{202e}"), policy)?
+            .with_harness_metadata(Some(true), raw_models)
+            .with_auth_note(Some("  opencode\u{202e} · valid (35m)\n"));
+        assert_eq!(target.label, "OpenAI");
+        assert_eq!(target.active, Some(true));
+        assert_eq!(target.auth_note.as_deref(), Some("opencode · valid (35m)"));
+        assert_eq!(target.models.len(), MAX_TARGET_MODELS);
+        assert_eq!(target.models.first().map(String::as_str), Some("gpt-5"));
+        assert!(target.models.iter().all(|m| !m.trim().is_empty()));
+
+        assert_eq!(StatusClass::Ok.edge_label(200), "OK 200");
+        assert_eq!(StatusClass::AuthRequired.edge_label(401), "Auth 401");
+        assert_eq!(StatusClass::NotFound.edge_label(404), "Edge 404");
+        assert_eq!(StatusClass::MethodNotAllowed.edge_label(405), "Edge 405");
+        assert_eq!(StatusClass::ServerError.edge_label(502), "Srv 502");
+        assert!(
+            StatusClass::NotFound
+                .edge_detail_note(404)
+                .contains("edge reachable")
+        );
+        assert!(
+            StatusClass::AuthRequired
+                .edge_detail_note(401)
+                .contains("route verified")
+        );
+
+        let mut outcome = ProbeOutcome::failed(
+            &target,
+            None,
+            None,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+            ProbeErrorClass::Connect,
+            "failed",
+        );
+        outcome.hops = Some(HopTrace {
+            hop_count: 2,
+            reached_target: true,
+            hops: vec![crate::HopEntry {
+                hop: 1,
+                ip: Some("192.0.2.1".into()),
+                rtt_ms: Some(1.2),
+            }],
+        });
+        assert_eq!(outcome.qos.score, 0);
+        assert_eq!(outcome.active, Some(true));
+        assert_eq!(outcome.models.len(), MAX_TARGET_MODELS);
+        outcome.redact();
+        assert!(outcome.resolved_ip.is_none());
+        assert!(
+            outcome
+                .hops
+                .as_ref()
+                .is_some_and(|h| h.hops.iter().all(|e| e.ip.is_none()))
+        );
         Ok(())
     }
 }

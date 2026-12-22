@@ -81,6 +81,24 @@ impl Palette {
         }
     }
 
+    /// Promote secondary ink on selected rows so contrast stays at or above 4.5:1.
+    pub fn selected_ink(self, ink: Rgba) -> Rgba {
+        if ink == self.muted { self.text } else { ink }
+    }
+
+    /// Card fill background that preserves >= 4.5:1 text contrast on idle and active cards.
+    pub fn card_bg(self, accent: Rgba, active: bool) -> Rgba {
+        if !active {
+            return self.panel;
+        }
+        let light = self.base.r > 0.5 && self.base.g > 0.5 && self.base.b > 0.5;
+        if light {
+            self.panel.lerp(accent, 0.08)
+        } else {
+            self.base.lerp(accent, 0.14)
+        }
+    }
+
     /// Recede the underlying dashboard without changing the modal's contrast.
     pub fn subdued(self) -> Self {
         let faint = self.base.lerp(self.muted, 0.40);

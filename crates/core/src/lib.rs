@@ -6,14 +6,16 @@ use tokio::sync::watch;
 
 pub use wirepulse_engine::{
     AgentEnvReport, CaBundleCheck, CaBundleStatus, DEFAULT_PROBE_SAMPLES, Diagnostics,
-    DualStackReport, EnvIssue, ErrorClass, EventSink, HttpStepEvent, IpFamily, IssueSeverity,
-    LoadedLatency, LoopbackPortCheck, MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES,
-    MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOOPBACK_PORTS, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS,
-    Measurement, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset,
-    ProbeReport, ProbeTarget, Profile, Progress, ProxyCaseConflict, ProxyMode, Route, RunOptions,
-    StatusClass, TransportConfig, inspect_agent_env, inspect_dual_stack, new_run_id,
-    now_utc_rfc3339_ms, payload, probe, probe_with_transport, proxy_env_present,
-    redacted_proxy_url, validate_ip, validate_proxy_url,
+    DualStackReport, EnvIssue, ErrorClass, EventSink, HOP_TRACE_TIMEOUT, HopEntry, HopTrace,
+    HttpStepEvent, IpFamily, IssueSeverity, LoadedLatency, LoopbackPortCheck, MAX_CA_CERT_BYTES,
+    MAX_CA_CERT_FILES, MAX_HOPS, MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOOPBACK_PORTS,
+    MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS, Measurement, ModelCost, ModelSpec,
+    ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
+    ProbeTarget, Profile, Progress, ProxyCaseConflict, ProxyMode, QosBand, QosInput, Route,
+    RunOptions, StatusClass, TransportConfig, TransportQos, TransportQosFactors,
+    compute_transport_qos, inspect_agent_env, inspect_dual_stack, new_run_id, now_utc_rfc3339_ms,
+    parse_traceroute_output, payload, probe, probe_with_transport, proxy_env_present,
+    redact_hop_trace, redacted_proxy_url, trace_hops, validate_ip, validate_proxy_url,
 };
 
 pub const NAME: &str = "WirePulse";
@@ -181,6 +183,7 @@ pub struct ProbeGrant {
     events: Option<EventSink>,
     run_id: Option<String>,
     privacy: bool,
+    hops: bool,
     deadline: Instant,
 }
 
@@ -217,6 +220,7 @@ impl ProbeGrant {
             events: None,
             run_id: None,
             privacy: false,
+            hops: false,
             deadline: Instant::now() + duration,
         })
     }
@@ -240,6 +244,12 @@ impl ProbeGrant {
         self
     }
 
+    /// Enable opt-in bounded OS hop tracing (traceroute/tracert) per target.
+    pub fn with_hops(mut self, hops: bool) -> Self {
+        self.hops = hops;
+        self
+    }
+
     pub fn targets(&self) -> &[ProbeTarget] {
         &self.targets
     }
@@ -255,6 +265,7 @@ impl ProbeGrant {
             events: self.events,
             run_id: self.run_id,
             privacy: self.privacy,
+            with_hops: self.hops,
         };
         tokio::time::timeout_at(
             self.deadline.into(),

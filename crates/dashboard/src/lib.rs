@@ -54,6 +54,61 @@ pub struct Insights {
     pub offset: usize,
 }
 
+/// One display-ready model row for the Providers -> Models -> Model Detail drill-down.
+#[derive(Clone, Default)]
+pub struct ModelRow {
+    pub id: String,
+    pub name: String,
+    pub context_label: String,
+    pub output_label: String,
+    pub cost_label: String,
+    pub caps_label: String,
+    pub params_summary: String,
+    pub detail_lines: Vec<(String, String)>,
+}
+
+/// Active drill-down depth inside the Providers overlay.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EndpointsDrill {
+    #[default]
+    Providers,
+    Models,
+    ModelDetail,
+}
+
+/// One display-ready endpoint row inside the on-demand Providers overlay.
+#[derive(Clone, Default)]
+pub struct EndpointProbeRow {
+    pub label: String,
+    pub host: String,
+    pub qos_score: Option<u8>,
+    pub qos_band: String,
+    pub warm_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub loss_pct: Option<f64>,
+    pub hops: Option<u8>,
+    pub status: String,
+    pub detail: String,
+    pub models: String,
+    pub active: Option<bool>,
+    pub model_rows: Vec<ModelRow>,
+}
+
+/// On-demand edge transport probe & QoS overlay. Opening never sends packets.
+#[derive(Clone, Default)]
+pub struct EndpointsOverlay {
+    pub set_name: String,
+    pub running: bool,
+    pub hops_enabled: bool,
+    pub status: String,
+    pub cursor: usize,
+    pub rows: Vec<EndpointProbeRow>,
+    pub drill: EndpointsDrill,
+    pub model_cursor: usize,
+    pub model_detail_offset: usize,
+}
+
 /// Lifecycle phase for the dashboard view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Phase {
@@ -131,6 +186,7 @@ pub struct View {
     /// Prior same-route and same-size medians: ping, download, upload.
     pub typical: Option<[f64; 3]>,
     pub insights: Option<Insights>,
+    pub endpoints: Option<EndpointsOverlay>,
 }
 
 /// Owns the terminal until dropped. Call `draw` again after an idle poll to

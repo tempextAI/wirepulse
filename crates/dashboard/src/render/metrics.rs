@@ -157,9 +157,8 @@ impl Canvas<'_> {
             let start = (line.w + gap) * i / 3;
             let end = (line.w + gap) * (i + 1) / 3 - gap;
             let card = line.skip(start).first(end - start);
-            let bg = c
-                .panel
-                .lerp(metric.color, if metric.active { 0.17 } else { 0.045 });
+            let bg = c.card_bg(metric.color, metric.active);
+            let note_ink = if metric.active { c.text } else { c.muted };
             self.fill(card.area(height), bg);
             if height >= 4 {
                 let stripe = if self.ascii {
@@ -193,7 +192,7 @@ impl Canvas<'_> {
             if big {
                 let heading = card.skip(2).first(card.w - 4);
                 self.left(heading, &label_text, title);
-                self.right(heading, metric.unit, Style::fg(c.muted));
+                self.right(heading, metric.unit, Style::fg(note_ink));
                 let body = card.skip(1);
                 for row in 0..3 {
                     let ink = metric.color.lerp(c.text, (2 - row) as f32 * 0.11);
@@ -213,9 +212,9 @@ impl Canvas<'_> {
                     && let Some(jit) = view.jitter_ms.filter(|v| v.is_finite() && *v >= 0.0)
                     && text.len() + 11 <= idx(body.w)
                 {
-                    (format!("{text} · jit {jit:.1}"), c.muted)
+                    (format!("{text} · jit {jit:.1}"), note_ink)
                 } else if i > 0 && text.len() + metric.note.len() + 3 <= idx(body.w) {
-                    (format!("{text} · {}", metric.note), c.muted)
+                    (format!("{text} · {}", metric.note), note_ink)
                 } else {
                     (text, c.text)
                 };
@@ -227,11 +226,11 @@ impl Canvas<'_> {
                 }
                 let heading = card.skip(2).first(card.w - 4);
                 self.left(heading, &label_text, title);
-                self.right(heading, metric.unit, Style::fg(c.muted));
+                self.right(heading, metric.unit, Style::fg(note_ink));
                 self.center(
                     body.below(6),
                     &format!("-- {}  ·  {}", metric.unit, metric.note),
-                    Style::fg(c.muted),
+                    Style::fg(note_ink),
                 );
             } else {
                 let content = card.below((height - 3) / 2);
@@ -248,7 +247,7 @@ impl Canvas<'_> {
                     let labels = body.skip(inset + 8);
                     self.left(labels, metric.label, title);
                     self.left(labels.below(1), &text, strong(c.text));
-                    self.left(labels.below(2), &metric.note, Style::fg(c.muted));
+                    self.left(labels.below(2), &metric.note, Style::fg(note_ink));
                 } else {
                     let body = if height >= 4 {
                         card.skip(1).below((height - 3) / 2)
@@ -257,7 +256,7 @@ impl Canvas<'_> {
                     };
                     self.center(body, metric.label, title);
                     self.center(body.below(1), &text, strong(metric.color));
-                    self.center(body.below(2), &metric.note, Style::fg(c.muted));
+                    self.center(body.below(2), &metric.note, Style::fg(note_ink));
                 }
             }
         }

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod catalog;
+mod harness;
 mod history;
 mod options;
 mod probe;
@@ -188,6 +190,25 @@ fn check_transport_and_doctor(
     let has_transport =
         args.proxy.is_some() || args.use_env_proxy || !args.ca_cert.is_empty() || args.use_env_ca;
     let allowed_none = args.command.is_none() && args.history.is_none() && !args.man;
+    let is_tui_launch = allowed_none
+        && !args.cli
+        && !args.dry_run
+        && !is_doctor
+        && matches!(args.output.chosen(), None | Some(Format::Tui));
+    if let Some(feed) = &args.targets_json {
+        if !is_probe && !is_tui_launch {
+            return Err("--targets-json applies only to probe or the interactive dashboard".into());
+        }
+        if !is_probe && feed.as_os_str() == "-" {
+            return Err(
+                "--targets-json - (stdin) cannot be used with the interactive dashboard; pass a JSON file path"
+                    .into(),
+            );
+        }
+    }
+    if args.harness.is_some() && !is_probe && !is_tui_launch {
+        return Err("--harness applies only to probe or the interactive dashboard".into());
+    }
     if has_transport
         && !is_doctor
         && !is_probe
@@ -549,6 +570,7 @@ async fn local(args: &Options) -> Result<ExitCode> {
         preset,
         set,
         count,
+        hops,
         allow_local,
         allow_insecure_http,
     }) = args.command.as_ref()
@@ -558,7 +580,10 @@ async fn local(args: &Options) -> Result<ExitCode> {
             targets,
             preset: *preset,
             set: set.as_deref(),
+            targets_json: args.targets_json.as_deref(),
+            harness: args.harness,
             count: *count,
+            hops: *hops,
             allow_local: *allow_local,
             allow_insecure_http: *allow_insecure_http,
         };
@@ -625,7 +650,13 @@ async fn local(args: &Options) -> Result<ExitCode> {
             if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                 return Err("Use a terminal for the dashboard, --cli for a test, or --help".into());
             }
-            ui::run(settings).await?;
+            let feed_targets = match &args.targets_json {
+                Some(path) => {
+                    probe::load_targets_json(path, wirepulse_core::ProbePolicy::default())?
+                }
+                None => Vec::new(),
+            };
+            ui::run(settings, feed_targets, args.harness).await?;
         }
         #[cfg(not(feature = "tui"))]
         {
