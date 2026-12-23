@@ -16,6 +16,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Credential-free target feeds (`--targets-json <PATH|->`):** Reads providers and model details from a JSON file or stdin, capped at `512 KiB`. Input containing unknown fields, such as `api_key`, `token`, or `headers`, is rejected.
 - **Read-only harness discovery (`--harness auto|opencode|codex|claude`):** Lists providers and models by running each installed tool's own status and model-listing commands. It does not read credential files, and it runs nothing under `--offline` or `--dry-run`.
 - **Providers and Models view (`N`):** A dashboard overlay for probing provider endpoints on demand, with model lists and per-model details. Opening it sends no network traffic.
+- **SDK budget example (`budget_preview`):** `cargo run --example budget_preview -p wirepulse-core` prints the planned download, upload, and hosts for every route and size. It sends no network traffic.
 - **Documentation:** Added and updated [guides/probes.md](guides/probes.md) and [guides/cli.md](guides/cli.md) covering phase-split probes, `doctor --agent-env`/`--dual-stack`, explicit proxy/CA flags, SSRF controls, and `ProbeGrant` SDK usage.
 
 ### Changed
