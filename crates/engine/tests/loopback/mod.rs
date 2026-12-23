@@ -5,7 +5,7 @@ use crate::{
     Endpoints, Error, ErrorClass, IpFamily, Mode, Profile, Progress, ProxyMode, Route, RunOptions,
     Session, TransportConfig, client,
     events::EventEmitter,
-    latency, measure_at, ping, probe_at, run_at_with_options,
+    latency, measure_at, ping, probe_at, run_at_with_options, time_limit,
     transfer::{Transfers, read_body},
 };
 use fixture::{Fixture, exercise};
@@ -166,7 +166,7 @@ async fn oversized_metadata_without_content_length_is_cut_off_and_optional() -> 
             .await?;
         meta.raw(&" ".repeat(65_537)).await?;
         // Keep this socket open: a reader waiting for EOF cannot reach the ping promptly.
-        timeout(Duration::from_secs(2), fixture.request(PING))
+        timeout(time_limit(Duration::from_secs(2)), fixture.request(PING))
             .await??
             .reply(502, "")
             .await
@@ -334,7 +334,7 @@ async fn dropping_the_future_closes_an_in_flight_download_or_upload() -> TestRes
             }
         };
         let mut socket = tokio::select! {
-            request = timeout(Duration::from_secs(5), partial) => request??,
+            request = timeout(time_limit(Duration::from_secs(5)), partial) => request??,
             _ = measure_at(25, true, false, tx, fixture.endpoints()) => return Err("completed before cancellation".into()),
         };
         assert!(rx.has_changed().is_err());
@@ -344,7 +344,7 @@ async fn dropping_the_future_closes_an_in_flight_download_or_upload() -> TestRes
         );
         let mut sink = tokio::io::sink();
         let drained = timeout(
-            Duration::from_secs(2),
+            time_limit(Duration::from_secs(2)),
             tokio::io::copy(&mut socket.stream, &mut sink),
         )
         .await?;
@@ -522,7 +522,11 @@ async fn direct_region_drops_an_ignored_range_before_waiting_for_body_bytes() ->
         // Withhold the body. The client must close without waiting for EOF.
         let mut byte = [0; 1];
         assert_eq!(
-            timeout(Duration::from_secs(2), peer.stream.read(&mut byte)).await??,
+            timeout(
+                time_limit(Duration::from_secs(2)),
+                peer.stream.read(&mut byte)
+            )
+            .await??,
             0
         );
         Ok(())
@@ -857,7 +861,11 @@ async fn ranged_download_rejects_malformed_or_duplicate_headers_and_ignored_rang
             .await?;
         let mut byte = [0; 1];
         assert_eq!(
-            timeout(Duration::from_secs(2), peer.stream.read(&mut byte)).await??,
+            timeout(
+                time_limit(Duration::from_secs(2)),
+                peer.stream.read(&mut byte)
+            )
+            .await??,
             0
         );
         Ok(())
@@ -877,7 +885,7 @@ async fn deadline_during_metadata_still_identifies_cloudflare() -> TestResult {
     let (tx, mut rx) = watch::channel(Progress::default());
     let mut run = Box::pin(measure_at(25, false, false, tx, fixture.endpoints()));
     let _meta = tokio::select! {
-        req = timeout(Duration::from_secs(5), fixture.request("GET /meta")) => req??,
+        req = timeout(time_limit(Duration::from_secs(5)), fixture.request("GET /meta")) => req??,
         _ = &mut run => return Err("finished without metadata".into()),
     };
     rx.wait_for(|p| p.status == "Checking network profile")

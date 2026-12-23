@@ -80,7 +80,7 @@ pub(super) async fn metadata(
 ) {
     let start = Instant::now();
     let mut response = match crate::cloudflare_request(client.get(format!("{origin}/meta")))
-        .timeout(Duration::from_secs(3))
+        .timeout(crate::time_limit(Duration::from_secs(3)))
         .send()
         .await
     {

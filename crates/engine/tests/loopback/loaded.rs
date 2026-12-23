@@ -2,7 +2,7 @@ use super::{Fixture, PING, TestResult, exercise, fixture::Request};
 use crate::{
     Error, MAX_LOADED_PROBES_PER_DIRECTION, Mode, Progress, client,
     loaded::{Position, Probes},
-    run_at,
+    run_at, time_limit,
     transfer::Transfers,
 };
 use std::time::Duration;
@@ -79,7 +79,8 @@ async fn moving_upload(
     };
     let probes = async {
         for _ in 1..MAX_LOADED_PROBES_PER_DIRECTION {
-            let mut probe = timeout(Duration::from_secs(2), fixture.request(PING)).await??;
+            let mut probe =
+                timeout(time_limit(Duration::from_secs(2)), fixture.request(PING)).await??;
             let before = meter.borrow().progress;
             sleep(METER_TICK).await;
             meter
@@ -301,7 +302,12 @@ async fn probe_refusal_does_not_fail_retry_or_change_the_main_transfer() -> Test
 
 async fn assert_closed(request: &mut Request) -> TestResult {
     let mut byte = [0_u8];
-    match timeout(Duration::from_secs(2), request.stream.read(&mut byte)).await? {
+    match timeout(
+        time_limit(Duration::from_secs(2)),
+        request.stream.read(&mut byte),
+    )
+    .await?
+    {
         Ok(count) => assert_eq!(count, 0),
         Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
     }
@@ -319,7 +325,7 @@ async fn deadline_closes_both_the_probe_and_the_transfer() -> TestResult {
         Ok::<_, Box<dyn std::error::Error>>((transfer, probe))
     };
     let (mut transfer, mut probe) = tokio::select! {
-        sockets = timeout(Duration::from_secs(5), active) => sockets??,
+        sockets = timeout(time_limit(Duration::from_secs(5)), active) => sockets??,
         _ = &mut run => return Err("completed before deadline".into()),
     };
     assert!(timeout(Duration::from_millis(25), run).await.is_err());

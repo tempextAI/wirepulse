@@ -444,6 +444,14 @@ impl Endpoints<'static> {
     }
 }
 
+/// Tests get 10 times as long. A paused or overloaded machine otherwise looks
+/// like a provider that does not reply. Wrap every limit that a test can reach:
+/// one that stays short ends before the test's own wait and hides a missing
+/// early exit.
+const fn time_limit(limit: Duration) -> Duration {
+    limit.saturating_mul(if cfg!(test) { 10 } else { 1 })
+}
+
 fn cloudflare_request(request: RequestBuilder) -> RequestBuilder {
     request.header(header::REFERER, CLOUDFLARE_REFERER)
 }
@@ -477,7 +485,7 @@ fn client_for(family: IpFamily) -> reqwest::ClientBuilder {
         .no_deflate()
         .no_zstd()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(5));
+        .connect_timeout(time_limit(Duration::from_secs(5)));
     match family {
         IpFamily::Auto => builder,
         IpFamily::V4 => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -511,7 +519,7 @@ pub(crate) fn client_for_transport_proxy(
         .no_deflate()
         .no_zstd()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(5));
+        .connect_timeout(time_limit(Duration::from_secs(5)));
     let builder = match family {
         IpFamily::Auto => builder,
         IpFamily::V4 => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -521,7 +529,10 @@ pub(crate) fn client_for_transport_proxy(
 }
 
 async fn ping(request: RequestBuilder) -> Result<reqwest::Response, Error> {
-    let mut response = request.timeout(Duration::from_secs(5)).send().await?;
+    let mut response = request
+        .timeout(time_limit(Duration::from_secs(5)))
+        .send()
+        .await?;
     if response.status() != StatusCode::OK {
         return Err(Error::Http(response.status().as_u16()));
     }
@@ -532,7 +543,10 @@ async fn ping(request: RequestBuilder) -> Result<reqwest::Response, Error> {
 // The regional file servers can close HEAD without sending a status. Never
 // read a full-file response when the server ignores our one-byte range.
 async fn regional_ping(request: RequestBuilder) -> Result<reqwest::Response, Error> {
-    let mut response = request.timeout(Duration::from_secs(5)).send().await?;
+    let mut response = request
+        .timeout(time_limit(Duration::from_secs(5)))
+        .send()
+        .await?;
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {}
         status if status.is_success() => return Err(Error::InvalidDownload),

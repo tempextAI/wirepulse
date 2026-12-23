@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 
 pub const MAX_LOOPBACK_PORTS: usize = 8;
-const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const LOOPBACK_PROBE_TIMEOUT: Duration = crate::time_limit(Duration::from_millis(250));
 
 const PROXY_ENV_VARS: [&str; 6] = [
     "HTTP_PROXY",
@@ -619,12 +619,16 @@ mod tests {
         drop(listener);
 
         // Edge-bound witness for MAX_LOOPBACK_PORTS vs MAX_LOOPBACK_PORTS + 1.
-        let at_cap: Vec<u16> = (0..MAX_LOOPBACK_PORTS)
-            .map(|i| 65_000 + u16::try_from(i).unwrap_or(0))
-            .collect();
-        let over_cap: Vec<u16> = (0..=MAX_LOOPBACK_PORTS)
-            .map(|i| 65_000 + u16::try_from(i).unwrap_or(0))
-            .collect();
+        // Check only IPv4 ports this test owns. macOS gives out free ports in
+        // order, so a fixed port can belong to a test that runs at the same time.
+        let mut owned = Vec::new();
+        let mut over_cap = Vec::new();
+        for _ in 0..=MAX_LOOPBACK_PORTS {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            over_cap.push(listener.local_addr()?.port());
+            owned.push(listener);
+        }
+        let at_cap: Vec<u16> = over_cap.iter().copied().take(MAX_LOOPBACK_PORTS).collect();
         assert_eq!(
             check_loopback_ports(&at_cap).await.len(),
             MAX_LOOPBACK_PORTS
@@ -633,6 +637,7 @@ mod tests {
             check_loopback_ports(&over_cap).await.len(),
             MAX_LOOPBACK_PORTS
         );
+        drop(owned);
 
         // Exercise whitespace-only proxy env var, inspect_agent_env, and inspect_dual_stack.
         assert!(!proxy_env_present_in(&[(

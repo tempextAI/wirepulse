@@ -1,5 +1,5 @@
 use super::{Endpoints, TestResult};
-use crate::Route;
+use crate::{Route, time_limit};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -165,7 +165,7 @@ pub async fn exercise<T>(
     server: impl Future<Output = TestResult>,
     client: impl Future<Output = T>,
 ) -> TestResult<T> {
-    let ((), outcome) = timeout(Duration::from_secs(12), async {
+    let ((), outcome) = timeout(time_limit(Duration::from_secs(12)), async {
         tokio::try_join!(server, async { Ok(client.await) })
     })
     .await??;

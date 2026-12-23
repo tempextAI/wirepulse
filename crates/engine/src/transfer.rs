@@ -43,7 +43,7 @@ pub(super) fn valid_byte_range(headers: &header::HeaderMap, bytes: usize) -> boo
     valid && ranges.next().is_none()
 }
 
-const STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const STALL_TIMEOUT: Duration = crate::time_limit(Duration::from_secs(20));
 
 /// Never buffer a transfer. Check the cumulative length even when the peer
 /// omits Content-Length or uses chunked framing, and propagate body errors.
