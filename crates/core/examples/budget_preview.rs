@@ -28,9 +28,9 @@ fn main() -> Result<(), String> {
     // A grant checks the size, route and deadline now. Only `run` sends traffic.
     let _grant = Grant::new(50, true, false, Duration::from_secs(60))?.with_loaded_latency()?;
     println!();
-    println!("Totals exclude headers, latency probes, retries and server replies.");
+    println!("Totals exclude headers, metadata, latency probes, retries and server replies.");
     println!(
-        "Loaded latency adds up to {MAX_LOADED_PROBES_PER_DIRECTION} zero-byte requests per direction."
+        "On direct Cloudflare tests, loaded latency adds up to {MAX_LOADED_PROBES_PER_DIRECTION} zero-byte requests per direction."
     );
     Ok(())
 }
