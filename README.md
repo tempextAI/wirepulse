@@ -29,7 +29,7 @@ All captures below show the real `wirepulse` dashboard running offline against 1
 | **Route Picker (`E`)**<br>Compare direct Cloudflare against six regional Hetzner + LibreSpeed routes with an offline local time-zone suggestion and zero discovery probes. | ![Route picker modal listing Cloudflare and six regional routes with a local time-zone hint](assets/dashboard-routes.png) |
 | **Run Details (`Enter`)**<br>Scrollable diagnostics and connection profile for any saved or just-completed unsaved test. | ![Run details overlay displaying full profile and timing diagnostics](assets/dashboard-details.png) |
 
-**Eight WCAG AA Themes (`C`)** — Every built-in palette (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) is tested to maintain `>= 4.5:1` text contrast across base, panel, and selection surfaces. Monochrome (`--no-color`) and ASCII (`--no-unicode`) modes are built in.
+**Eight WCAG AA Themes (`C`)** — Every built-in palette (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) is tested to maintain `>= 4.5:1` text contrast across base, panel, and selection surfaces in 24-bit color. Monochrome (`--no-color`) and ASCII (`--no-unicode`) modes are built in. See the [Themes Guide](guides/themes.md) for contrast ratios and color settings.
 
 ![Four WirePulse themes side by side: default, catppuccin, tokyo-night, and solarized-light](assets/themes-gallery.png)
 
@@ -248,7 +248,7 @@ cargo run --example budget_preview -p wirepulse-core
 
 ## Developer Links
 
-[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [Endpoint Probes](guides/probes.md) · [CI & SLA Guide](guides/ci-sla.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [Endpoint Probes](guides/probes.md) · [CI & SLA Guide](guides/ci-sla.md) · [Themes Guide](guides/themes.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ---
 

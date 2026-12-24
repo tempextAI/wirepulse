@@ -18,6 +18,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Providers and Models view (`N`):** A dashboard overlay for probing provider endpoints on demand, with model lists and per-model details. Opening it sends no network traffic.
 - **SDK budget example (`budget_preview`):** `cargo run --example budget_preview -p wirepulse-core` prints the planned download, upload, and hosts for every route and size. It sends no network traffic.
 - **Documentation:** Added and updated [guides/probes.md](guides/probes.md) and [guides/cli.md](guides/cli.md) covering phase-split probes, `doctor --agent-env`/`--dual-stack`, explicit proxy/CA flags, SSRF controls, and `ProbeGrant` SDK usage.
+- **Themes guide:** [guides/themes.md](guides/themes.md) lists contrast ratios for all eight themes and explains the color and ASCII settings.
 
 ### Changed
 
