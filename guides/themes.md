@@ -82,16 +82,16 @@ The first match decides:
 | Order | Setting | Dashboard color |
 | --- | --- | --- |
 | 1 | `--no-color` | Off |
-| 1 | `--color` | On, with the `NO_COLOR` exception below |
+| 1 | `--color` | On |
 | 2 | `TERM=dumb`, or `NO_COLOR` with any value, even `0` | Off |
 | 3 | `CLICOLOR_FORCE` with any value except `0` | On |
 | 4 | `CLICOLOR=0` | Off |
 | 5 | `"color"` in `config.json` | `true` is on, `false` is off |
-| 6 | Nothing set | On, if the terminal reports color support |
+| 6 | Nothing set | On |
 
-An empty `NO_COLOR` or `CLICOLOR_FORCE` counts as not set. Passing `--color` and `--no-color` together is an error.
+"On" still needs a terminal that reports color support. An empty `NO_COLOR` or `CLICOLOR_FORCE` counts as not set. Passing `--color` and `--no-color` together is an error.
 
-**Known issue:** `--color` does not bring color back to the dashboard while `NO_COLOR` is set. Selected rows also lose their highlight, and `config show` still reports that color is on. On macOS and Linux, remove the variable for that run instead:
+**In v1.0.0:** the dashboard ignores `--color` while `NO_COLOR` is set. On macOS and Linux, remove the variable for that run instead:
 
 ```sh
 env -u NO_COLOR wirepulse

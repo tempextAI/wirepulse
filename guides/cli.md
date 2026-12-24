@@ -50,7 +50,7 @@ Settings resolve in strict order: **CLI flags → environment variables → `con
 
 - `--config PATH` or `WIREPULSE_CONFIG` selects the JSON file (default `~/.wirepulse/config.json`). Unknown JSON keys fail with the file path. Optional `"probe_sets"` maps named target lists for `wirepulse probe --set <NAME>`.
 - `--theme` and `WIREPULSE_THEME` select one of eight WCAG AA themes: `default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`.
-- `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, and `TERM=dumb` control color, and `--no-color` always turns it off in the dashboard. See [Themes, Contrast, and Color Settings](themes.md) for the full order and one known issue with `--color`.
+- `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, and `TERM=dumb` control color in the dashboard; `--color` and `--no-color` override them. See [Themes, Contrast, and Color Settings](themes.md) for the full order.
 
 Example `~/.wirepulse/config.json`:
 

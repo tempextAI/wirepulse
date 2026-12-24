@@ -1,6 +1,7 @@
 //! Direct-buffer OpenTUI frontend for WirePulse.
 //! The caller owns measurements, history, redaction, and all state transitions.
 
+use std::env;
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
@@ -197,6 +198,39 @@ pub struct Dashboard {
     input: input::Input,
 }
 
+/// Color depth of this terminal without `NO_COLOR`, by the renderer's own rules.
+/// The renderer reports no color while `NO_COLOR` is set, but `View::no_color`
+/// already applies it, and an explicit `--color` must be able to override it.
+fn color_depth(lookup: impl Fn(&str) -> Option<String>) -> ColorSupport {
+    let get = |name| lookup(name).unwrap_or_default();
+    let (term, program, color) = (get("TERM"), get("TERM_PROGRAM"), get("COLORTERM"));
+    let is = |value: &str, name: &str| value.eq_ignore_ascii_case(name);
+    let apple = is(&program, "Apple_Terminal");
+    let screen =
+        lookup("STY").is_some() || (term.starts_with("screen") && lookup("TMUX").is_none());
+    let truecolor = is(&color, "truecolor")
+        || is(&color, "24bit")
+        || lookup("WT_SESSION").is_some()
+        || is(&program, "Windows_Terminal")
+        || ["24bit", "truecolor"]
+            .iter()
+            .any(|mark| term.contains(mark))
+        || ["alacritty", "kitty", "wezterm", "ghostty", "foot"]
+            .iter()
+            .any(|name| term.contains(name) || is(&program, name) || program.contains(name));
+    if screen && !apple {
+        ColorSupport::Extended
+    } else if truecolor && !apple {
+        ColorSupport::TrueColor
+    } else if term.contains("256") {
+        ColorSupport::Extended
+    } else if apple || !term.is_empty() {
+        ColorSupport::Basic
+    } else {
+        ColorSupport::None
+    }
+}
+
 impl Dashboard {
     pub fn open() -> io::Result<Self> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -207,7 +241,10 @@ impl Dashboard {
         }
         let (width, height) = terminal_size_or_default();
         let renderer = TerminalRenderer::open(width, height)?;
-        let colors = renderer.color_support();
+        let mut colors = renderer.color_support();
+        if colors == ColorSupport::None {
+            colors = color_depth(|name| env::var(name).ok());
+        }
         let input = input::Input::new()?;
         Ok(Self {
             renderer,
@@ -235,5 +272,42 @@ impl Dashboard {
     /// the same read remain queued; `Duration::ZERO` never waits for input.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<Option<Key>> {
         self.input.poll(timeout, self.renderer.size())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_color_does_not_hide_the_terminal_color_depth() {
+        let depth = |vars: &[(&str, &str)]| {
+            color_depth(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let term = ("TERM", "xterm-256color");
+        let truecolor = ("COLORTERM", "truecolor");
+        let off = ("NO_COLOR", "1");
+        for (vars, expected) in [
+            (vec![off], ColorSupport::None),
+            (vec![off, ("TERM", "xterm")], ColorSupport::Basic),
+            (vec![off, term], ColorSupport::Extended),
+            (vec![off, term, truecolor], ColorSupport::TrueColor),
+            (vec![off, ("TERM", "xterm-kitty")], ColorSupport::TrueColor),
+            (vec![off, ("WT_SESSION", "1")], ColorSupport::TrueColor),
+            (
+                vec![off, ("TERM", "screen"), truecolor],
+                ColorSupport::Extended,
+            ),
+            (
+                vec![off, term, truecolor, ("TERM_PROGRAM", "Apple_Terminal")],
+                ColorSupport::Extended,
+            ),
+        ] {
+            assert_eq!(depth(&vars), expected, "{vars:?}");
+        }
     }
 }

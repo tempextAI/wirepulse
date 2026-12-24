@@ -25,6 +25,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **`--preset ai` targets:** Probes each provider's `/models` route instead of the site root, and adds `api.x.ai`.
 - **Dashboard contrast:** Secondary text on selected rows and active metric cards now uses the primary text color.
 
+### Fixed
+
+- **`--color` with `NO_COLOR`:** `--color` now turns color on in the dashboard even when `NO_COLOR` is set.
+
 ## [1.0.0] - 2026-12-19
 
 Initial public release of WirePulse.
