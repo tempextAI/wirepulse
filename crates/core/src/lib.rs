@@ -1,6 +1,7 @@
 //! Single-use measurement grants, supported routes, and shared types for WirePulse.
 #![forbid(unsafe_code)]
 
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -9,13 +10,14 @@ pub use wirepulse_engine::{
     DualStackReport, EnvIssue, ErrorClass, EventSink, HOP_TRACE_TIMEOUT, HopEntry, HopTrace,
     HttpStepEvent, IpFamily, IssueSeverity, LoadedLatency, LoopbackPortCheck, MAX_CA_CERT_BYTES,
     MAX_CA_CERT_FILES, MAX_HOPS, MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOOPBACK_PORTS,
-    MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS, Measurement, ModelCost, ModelSpec,
-    ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
-    ProbeTarget, Profile, Progress, ProxyCaseConflict, ProxyMode, QosBand, QosInput, Route,
-    RunOptions, StatusClass, TransportConfig, TransportQos, TransportQosFactors,
-    compute_transport_qos, inspect_agent_env, inspect_dual_stack, new_run_id, now_utc_rfc3339_ms,
-    parse_traceroute_output, payload, probe, probe_with_transport, proxy_env_present,
-    redact_hop_trace, redacted_proxy_url, trace_hops, validate_ip, validate_proxy_url,
+    MAX_MODEL_CATALOG_BYTES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS,
+    MODEL_CATALOG_URL, Measurement, ModelCost, ModelSpec, ProbeErrorClass, ProbeOptions,
+    ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, Profile, Progress,
+    ProxyCaseConflict, ProxyMode, QosBand, QosInput, Route, RunOptions, StatusClass,
+    TransportConfig, TransportQos, TransportQosFactors, compute_transport_qos, fetch_model_catalog,
+    inspect_agent_env, inspect_dual_stack, new_run_id, now_utc_rfc3339_ms, parse_traceroute_output,
+    payload, probe, probe_with_transport, proxy_env_present, redact_hop_trace, redacted_proxy_url,
+    trace_hops, trim_idle_caches, validate_ip, validate_proxy_url,
 };
 
 pub const NAME: &str = "WirePulse";
@@ -35,6 +37,25 @@ pub const THEMES: [&str; 8] = [
 
 /// Authorizes a fixed payload, destination route, socket family, and deadline.
 /// Consuming the grant prevents reuse by an in-process measurement.
+///
+/// # Examples
+///
+/// Preview a transfer budget and construct a single-use grant without sending traffic:
+///
+/// ```
+/// use std::time::Duration;
+/// use wirepulse_core::{Grant, IpFamily, Route, payload};
+///
+/// fn main() -> Result<(), String> {
+///     let (down_mb, up_mb) = payload(50).map_err(|err| err.to_string())?;
+///     assert_eq!((down_mb, up_mb), (50, 20));
+///
+///     let grant = Grant::for_route(50, true, false, Duration::from_secs(60), Route::Hillsboro)?
+///         .with_ip_family(IpFamily::V4);
+///     drop(grant);
+///     Ok(())
+/// }
+/// ```
 pub struct Grant {
     size: u32,
     private: bool,
@@ -276,6 +297,260 @@ impl ProbeGrant {
     }
 }
 
+/// Single-use authorization for one bounded, credential-free download of the
+/// public `models.dev` model catalogue (`MODEL_CATALOG_URL`, capped at
+/// `MAX_MODEL_CATALOG_BYTES`).
+///
+/// # Examples
+///
+/// Construct and configure an on-demand catalogue refresh grant without sending traffic:
+///
+/// ```
+/// use std::time::Duration;
+/// use wirepulse_core::{CatalogRefreshGrant, IpFamily, MODEL_CATALOG_URL};
+///
+/// fn main() -> Result<(), String> {
+///     assert_eq!(MODEL_CATALOG_URL, "https://models.dev/api.json");
+///     let grant = CatalogRefreshGrant::new(Duration::from_secs(15))?
+///         .with_ip_family(IpFamily::V4);
+///     drop(grant);
+///     Ok(())
+/// }
+/// ```
+pub struct CatalogRefreshGrant {
+    ip_family: IpFamily,
+    transport: TransportConfig,
+    deadline: Instant,
+}
+
+impl CatalogRefreshGrant {
+    pub fn new(duration: Duration) -> Result<Self, String> {
+        if duration.is_zero() || duration > Duration::from_secs(30) {
+            return Err("Catalog refresh grant outside the 1–30000 ms window".into());
+        }
+        Ok(Self {
+            ip_family: IpFamily::Auto,
+            transport: TransportConfig::default(),
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    /// Constrain the catalogue socket to IPv4 or IPv6 when requested.
+    pub fn with_ip_family(mut self, ip_family: IpFamily) -> Self {
+        self.ip_family = ip_family;
+        self
+    }
+
+    /// Configure explicit proxy and/or additive PEM root CA bundles.
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Execute the single-use anonymous download within the grant deadline.
+    pub async fn run(self) -> Result<Vec<u8>, String> {
+        if self.deadline <= Instant::now() {
+            return Err("Catalog refresh grant expired".into());
+        }
+        match tokio::time::timeout_at(
+            self.deadline.into(),
+            wirepulse_engine::fetch_model_catalog(&self.transport, self.ip_family),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_elapsed) => Err("Catalog refresh deadline expired".into()),
+        }
+    }
+}
+
+/// Filter criteria used by CLI commands, MCP tools, and agent SDK callers when
+/// selecting current models from local catalogues or verified provider targets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_cost: Option<f64>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub tool_call: bool,
+    #[serde(default)]
+    pub structured_output: bool,
+    #[serde(default)]
+    pub open_weights: bool,
+    #[serde(default = "default_model_limit")]
+    pub limit: usize,
+}
+
+const fn default_model_limit() -> usize {
+    50
+}
+
+impl Default for ModelFilter {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            query: None,
+            min_context: None,
+            max_input_cost: None,
+            reasoning: false,
+            tool_call: false,
+            structured_output: false,
+            open_weights: false,
+            limit: default_model_limit(),
+        }
+    }
+}
+
+impl ModelFilter {
+    /// Return true when a provider identifier matches the optional provider filter.
+    pub fn matches_provider(&self, provider_id: &str) -> bool {
+        let Some(needle) = self.provider.as_deref() else {
+            return true;
+        };
+        let needle = needle.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        let low = provider_id.trim().to_ascii_lowercase();
+        low == needle || low.contains(&needle)
+    }
+
+    /// Return true when a sanitized model specification satisfies every active criterion.
+    pub fn matches(&self, spec: &ModelSpec) -> bool {
+        if let Some(q) = self.query.as_deref() {
+            let needle = q.trim().to_ascii_lowercase();
+            if !needle.is_empty() {
+                let in_id = spec.id.to_ascii_lowercase().contains(&needle);
+                let in_name = spec
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&needle));
+                let in_family = spec
+                    .family
+                    .as_deref()
+                    .is_some_and(|f| f.to_ascii_lowercase().contains(&needle));
+                if !in_id && !in_name && !in_family {
+                    return false;
+                }
+            }
+        }
+        if let Some(min_ctx) = self.min_context
+            && spec.context_window.is_none_or(|ctx| ctx < min_ctx)
+        {
+            return false;
+        }
+        if let Some(max_in) = self.max_input_cost {
+            if !max_in.is_finite() || max_in < 0.0 {
+                return false;
+            }
+            let input = spec.cost.as_ref().and_then(|c| c.input);
+            if input.is_none_or(|rate| !rate.is_finite() || rate > max_in) {
+                return false;
+            }
+        }
+        if self.reasoning && spec.reasoning != Some(true) {
+            return false;
+        }
+        if self.tool_call && spec.tool_call != Some(true) {
+            return false;
+        }
+        if self.structured_output && spec.structured_output != Some(true) {
+            return false;
+        }
+        if self.open_weights && spec.open_weights != Some(true) {
+            return false;
+        }
+        true
+    }
+
+    /// Clamp result counts to a safe bounded ceiling for CLI and MCP responses.
+    pub fn capped_limit(&self) -> usize {
+        self.limit.clamp(1, 500)
+    }
+}
+
+/// One model specification paired with its canonical provider identifier.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelCatalogEntry {
+    pub provider: String,
+    #[serde(flatten)]
+    pub spec: ModelSpec,
+}
+
+/// Combined endpoint transport quality and verified model metadata for one provider.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndpointModelReport {
+    pub provider: String,
+    pub host: String,
+    pub url: String,
+    pub transport_ok: bool,
+    pub qos_score: u8,
+    pub qos_band: QosBand,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warm_median_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<f64>,
+    pub loss_pct: f64,
+    pub verified_models: Vec<ModelSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<ProbeErrorClass>,
+}
+
+/// Build an agent-ready verification summary pairing each endpoint's transport
+/// QoS score with its filtered model specifications.
+pub fn summarize_verification(
+    report: &ProbeReport,
+    filter: &ModelFilter,
+) -> Vec<EndpointModelReport> {
+    let cap = filter.capped_limit();
+    let mut out = Vec::with_capacity(report.results.len());
+    for item in &report.results {
+        if !filter.matches_provider(&item.label) && !filter.matches_provider(&item.host) {
+            continue;
+        }
+        let verified_models: Vec<ModelSpec> = if item.model_specs.is_empty() {
+            item.models
+                .iter()
+                .map(|id| ModelSpec {
+                    id: id.clone(),
+                    ..ModelSpec::default()
+                })
+                .filter(|spec| filter.matches(spec))
+                .take(cap)
+                .collect()
+        } else {
+            item.model_specs
+                .iter()
+                .filter(|spec| filter.matches(spec))
+                .take(cap)
+                .cloned()
+                .collect()
+        };
+        out.push(EndpointModelReport {
+            provider: item.label.clone(),
+            host: item.host.clone(),
+            url: item.target.clone(),
+            transport_ok: item.transport_ok,
+            qos_score: item.qos.score,
+            qos_band: item.qos.band,
+            warm_median_ms: item.warm_median_ms,
+            p95_ms: item.p95_ms,
+            loss_pct: item.loss_pct,
+            verified_models,
+            error_class: item.error_class,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +728,60 @@ mod tests {
             Err(message) if message == "Probe grant expired"
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_refresh_grant_enforces_bounds_and_expiry_before_io() -> Result<(), String> {
+        assert!(CatalogRefreshGrant::new(Duration::ZERO).is_err());
+        assert!(CatalogRefreshGrant::new(Duration::from_secs(31)).is_err());
+        let mut grant = CatalogRefreshGrant::new(Duration::from_secs(15))?
+            .with_ip_family(IpFamily::V4)
+            .with_transport(TransportConfig::default());
+        grant.deadline = Instant::now();
+        assert!(matches!(
+            grant.run().await,
+            Err(message) if message == "Catalog refresh grant expired"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn model_filter_matches_capabilities_context_and_cost() {
+        let spec = ModelSpec {
+            id: "claude-sonnet-4-5".into(),
+            name: Some("Claude Sonnet 4.5".into()),
+            family: Some("claude".into()),
+            context_window: Some(200_000),
+            max_output: Some(64_000),
+            cost: Some(ModelCost {
+                input: Some(3.0),
+                output: Some(15.0),
+                ..ModelCost::default()
+            }),
+            reasoning: Some(true),
+            tool_call: Some(true),
+            structured_output: Some(true),
+            open_weights: Some(false),
+            ..ModelSpec::default()
+        };
+        let strict = ModelFilter {
+            provider: Some("anthropic".into()),
+            query: Some("sonnet".into()),
+            min_context: Some(128_000),
+            max_input_cost: Some(5.0),
+            reasoning: true,
+            tool_call: true,
+            structured_output: true,
+            open_weights: false,
+            limit: 10,
+        };
+        assert!(strict.matches_provider("Anthropic"));
+        assert!(!strict.matches_provider("OpenAI"));
+        assert!(strict.matches(&spec));
+        let too_cheap = ModelFilter {
+            max_input_cost: Some(1.0),
+            ..strict
+        };
+        assert!(!too_cheap.matches(&spec));
     }
 }

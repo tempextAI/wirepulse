@@ -4,7 +4,7 @@
 set -eu
 
 VERSION="${VERSION:-1.0.0}"
-REPO="${REPO:-TempextAI/wirepulse}"
+REPO="${REPO:-tempextAI/wirepulse}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 LIBC="${LIBC:-musl}"
 

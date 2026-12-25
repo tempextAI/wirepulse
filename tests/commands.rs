@@ -874,3 +874,707 @@ fn proxy_flags_redact_credentials_validate_conflicts_and_stream_probe_http_steps
     let _ = server.join();
     Ok(())
 }
+
+#[test]
+fn ambient_ssl_cert_file_does_not_poison_probes_without_use_env_ca() -> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let home = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let _: std::io::Result<()> =
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0_u8; 512];
+            if sock.read(&mut buf).unwrap_or(0) > 0 {
+                let _: std::io::Result<()> = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let target = format!("http://127.0.0.1:{port}/");
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SSL_CERT_FILE", "/nonexistent/poison-ca.pem")
+        .args([
+            "probe",
+            &target,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--count",
+            "1",
+            "--ipv4",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        ok_out.status.success(),
+        "ambient SSL_CERT_FILE poisoned probe without --use-env-ca: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let _: std::thread::Result<()> = server.join();
+
+    let err_out = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SSL_CERT_FILE", "/nonexistent/poison-ca.pem")
+        .args([
+            "probe",
+            &target,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--use-env-ca",
+            "--count",
+            "1",
+            "--ipv4",
+            "--json",
+        ])
+        .output()?;
+    assert!(!err_out.status.success());
+    Ok(())
+}
+
+#[test]
+fn history_combined_filters_offset_and_csv_full_formula_escaping() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    assert!(run(home.path(), &["init", "--offline"])?.status.success());
+    let db = home.path().join(".wirepulse/history.db");
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute_batch(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server) VALUES
+         ('2026-12-01 10:00', 18.0, 1.5, 210.0, 40.0, 50, 15, 'hil-speed.hetzner.com / laxspeed.sharktech.net'),
+         ('2026-12-10 12:00', 14.0, 1.1, 290.0, 65.0, 50, 15, 'hil-speed.hetzner.com / laxspeed.sharktech.net'),
+         ('2026-12-12 13:00', 11.0, 0.9, 340.0, 82.0, 50, 20, 'speed.cloudflare.com'),
+         ('2026-12-15 15:00', 12.0, 1.0, 315.0, 72.0, 50, 15, 'hil-speed.hetzner.com / laxspeed.sharktech.net'),
+         ('2026-12-20 18:00', 13.0, 1.2, 305.0, 70.0, 50, 15, 'hil-speed.hetzner.com / laxspeed.sharktech.net');",
+    )?;
+    drop(conn);
+
+    let combined = run(
+        home.path(),
+        &[
+            "--offline",
+            "history",
+            "10",
+            "--since",
+            "2026-12-05",
+            "--until",
+            "2026-12-20",
+            "--route",
+            "hil",
+            "--offset",
+            "1",
+            "--json",
+        ],
+    )?;
+    assert!(
+        combined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&combined.stderr)
+    );
+    let data: Value = serde_json::from_slice(&combined.stdout)?;
+    assert_eq!(data["total_runs"], 5);
+    assert_eq!(data["matched_runs"], 3);
+    assert_eq!(data["shown_runs"], 2);
+    assert_eq!(data["offset"], 1);
+    assert_eq!(data["runs"][0]["tested_at"], "2026-12-15 15:00");
+    assert_eq!(data["runs"][1]["tested_at"], "2026-12-10 12:00");
+
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute_batch(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server) VALUES
+         ('=CMD()', 10.0, 1.0, 100.0, 20.0, 25, 10, 'speed.cloudflare.com'),
+         ('+SUM(1,2)', 10.0, 1.0, 100.0, 20.0, 25, 10, 'speed.cloudflare.com'),
+         ('-2+3', 10.0, 1.0, 100.0, 20.0, 25, 10, 'speed.cloudflare.com'),
+         ('@HYPERLINK()', 10.0, 1.0, 100.0, 20.0, 25, 10, 'speed.cloudflare.com'),
+         ('\tTAB_CELL', 10.0, 1.0, 100.0, 20.0, 25, 10, 'speed.cloudflare.com');",
+    )?;
+    drop(conn);
+
+    let csv = run(
+        home.path(),
+        &["--offline", "history", "20", "--csv", "--csv-full"],
+    )?;
+    assert!(csv.status.success());
+    let text = String::from_utf8(csv.stdout)?;
+    assert!(text.starts_with(
+        "tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,route,download_ms,upload_ms,loaded_down_ms,loaded_up_ms,retry\n"
+    ));
+    for needle in [
+        "\"'=CMD()\",",
+        "\"'+SUM(1,2)\",",
+        "\"'-2+3\",",
+        "\"'@HYPERLINK()\",",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in:\n{text}");
+    }
+    assert!(
+        !text.contains('\t'),
+        "control tab character must not reach CSV output:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_show_edge_cases_and_precedence() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+
+    let syntax_cfg = home.path().join("broken.json");
+    std::fs::write(&syntax_cfg, "{not valid json")?;
+    let syntax_err = run(
+        home.path(),
+        &[
+            "--offline",
+            "--config",
+            syntax_cfg.to_str().ok_or("path")?,
+            "config",
+            "show",
+        ],
+    )?;
+    assert_eq!(syntax_err.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&syntax_err.stderr).contains("broken.json"));
+
+    let unknown_cfg = home.path().join("unknown.json");
+    std::fs::write(&unknown_cfg, r#"{"size":50,"unexpected_knob":1}"#)?;
+    let unknown_err = run(
+        home.path(),
+        &[
+            "--offline",
+            "--config",
+            unknown_cfg.to_str().ok_or("path")?,
+            "config",
+            "show",
+        ],
+    )?;
+    assert_eq!(unknown_err.status.code(), Some(2));
+
+    let missing_cfg = home.path().join("does-not-exist.json");
+    let missing_err = run(
+        home.path(),
+        &[
+            "--offline",
+            "--config",
+            missing_cfg.to_str().ok_or("path")?,
+            "config",
+            "show",
+        ],
+    )?;
+    assert_eq!(missing_err.status.code(), Some(2));
+
+    let env_cfg = home.path().join("env.json");
+    std::fs::write(&env_cfg, r#"{"size":100,"theme":"dracula"}"#)?;
+    let cli_cfg = home.path().join("cli.json");
+    std::fs::write(&cli_cfg, r#"{"size":50,"theme":"nord"}"#)?;
+
+    let env_wins = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("WIREPULSE_CONFIG", &env_cfg)
+        .env("WIREPULSE_THEME", "gruvbox")
+        .args([
+            "--offline",
+            "--config",
+            cli_cfg.to_str().ok_or("path")?,
+            "config",
+            "show",
+            "--json",
+        ])
+        .output()?;
+    assert!(env_wins.status.success());
+    let env_json: Value = serde_json::from_slice(&env_wins.stdout)?;
+    assert_eq!(env_json["config_source"], "cli");
+    assert_eq!(env_json["settings"]["size"]["value"], 50);
+    assert_eq!(env_json["settings"]["size"]["source"], "config.json");
+    assert_eq!(env_json["settings"]["theme"]["value"], "gruvbox");
+    assert_eq!(env_json["settings"]["theme"]["source"], "env");
+
+    let cli_wins = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("WIREPULSE_THEME", "gruvbox")
+        .args([
+            "--offline",
+            "--config",
+            cli_cfg.to_str().ok_or("path")?,
+            "--theme",
+            "catppuccin",
+            "config",
+            "show",
+            "--json",
+        ])
+        .output()?;
+    assert!(cli_wins.status.success());
+    let cli_json: Value = serde_json::from_slice(&cli_wins.stdout)?;
+    assert_eq!(cli_json["settings"]["theme"]["value"], "catppuccin");
+    assert_eq!(cli_json["settings"]["theme"]["source"], "cli");
+    assert!(!home.path().join(".wirepulse").exists());
+    Ok(())
+}
+
+#[test]
+fn support_summary_privacy_precedence_and_override() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    assert!(run(home.path(), &["init", "--offline"])?.status.success());
+    let db = home.path().join(".wirepulse/history.db");
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute_batch(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,isp,ip,server) VALUES
+         ('2026-12-20 11:15', 14.5, 1.3, 285.4, 71.2, 50, 15, 'PrivateFiber', '203.0.113.55', 'hil-speed.hetzner.com / laxspeed.sharktech.net');",
+    )?;
+    drop(conn);
+
+    let cfg = home.path().join("privacy.json");
+    std::fs::write(&cfg, r#"{"privacy":true}"#)?;
+    let cfg_str = cfg.to_str().ok_or("path")?;
+
+    let hidden = run(
+        home.path(),
+        &[
+            "--offline",
+            "--config",
+            cfg_str,
+            "support-summary",
+            "--json",
+        ],
+    )?;
+    assert!(hidden.status.success());
+    let hidden_text = String::from_utf8(hidden.stdout)?;
+    let hidden_json: Value = serde_json::from_str(&hidden_text)?;
+    assert_eq!(hidden_json["redacted"], true);
+    assert_eq!(hidden_json["latest"]["route_id"], "private");
+    assert!(!hidden_text.contains("PrivateFiber") && !hidden_text.contains("203.0.113.55"));
+
+    let shown = run(
+        home.path(),
+        &[
+            "--offline",
+            "--config",
+            cfg_str,
+            "--no-privacy",
+            "support-summary",
+            "--json",
+        ],
+    )?;
+    assert!(shown.status.success());
+    let shown_text = String::from_utf8(shown.stdout)?;
+    let shown_json: Value = serde_json::from_str(&shown_text)?;
+    assert_eq!(shown_json["redacted"], true);
+    assert_eq!(shown_json["latest"]["route_id"], "hil");
+    assert!(
+        !shown_text.contains("PrivateFiber")
+            && !shown_text.contains("203.0.113.55")
+            && !shown_text.contains("hetzner.com")
+            && !shown_text.contains("2026-12-20")
+    );
+    Ok(())
+}
+
+#[test]
+fn history_prune_leap_day_no_save_and_zero_match_edge_cases() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    assert!(run(home.path(), &["init", "--offline"])?.status.success());
+    let db = home.path().join(".wirepulse/history.db");
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute_batch(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server) VALUES
+         ('2024-02-28 23:59', 15.0, 1.2, 220.0, 50.0, 25, 10, 'speed.cloudflare.com'),
+         ('2024-03-01 00:01', 12.0, 0.9, 310.0, 80.0, 25, 10, 'speed.cloudflare.com');",
+    )?;
+    drop(conn);
+
+    let bad_leap = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "history",
+            "prune",
+            "--before",
+            "2025-02-29",
+        ],
+    )?;
+    assert_eq!(bad_leap.status.code(), Some(2));
+
+    let refused = run(
+        home.path(),
+        &[
+            "--offline",
+            "--no-save",
+            "history",
+            "prune",
+            "--before",
+            "2024-02-29",
+        ],
+    )?;
+    assert_eq!(refused.status.code(), Some(3));
+
+    let preview = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--json",
+            "history",
+            "prune",
+            "--before",
+            "2024-02-29",
+        ],
+    )?;
+    assert!(preview.status.success());
+    let preview_json: Value = serde_json::from_slice(&preview.stdout)?;
+    assert_eq!(preview_json["would_delete"], 1);
+    assert_eq!(preview_json["deleted"], 0);
+
+    let noop = run(
+        home.path(),
+        &[
+            "--offline",
+            "--save",
+            "--json",
+            "history",
+            "prune",
+            "--before",
+            "2020-01-01",
+        ],
+    )?;
+    assert!(noop.status.success());
+    let noop_json: Value = serde_json::from_slice(&noop.stdout)?;
+    assert_eq!(noop_json["deleted"], 0);
+
+    let deleted = run(
+        home.path(),
+        &[
+            "--offline",
+            "--save",
+            "--json",
+            "history",
+            "prune",
+            "--before",
+            "2024-02-29",
+        ],
+    )?;
+    assert!(deleted.status.success());
+    let deleted_json: Value = serde_json::from_slice(&deleted.stdout)?;
+    assert_eq!(deleted_json["deleted"], 1);
+
+    let remaining = run(home.path(), &["--offline", "--history", "--json"])?;
+    let rem_json: Value = serde_json::from_slice(&remaining.stdout)?;
+    assert_eq!(rem_json["total_runs"], 1);
+    assert_eq!(rem_json["runs"][0]["tested_at"], "2024-03-01 00:01");
+    Ok(())
+}
+
+#[test]
+fn models_list_refresh_and_verify_work_offline_and_on_loopback() -> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let home = tempfile::tempdir()?;
+    let cache_dir = home.path().join(".wirepulse");
+    std::fs::create_dir_all(&cache_dir)?;
+    let synthetic_catalog = serde_json::json!({
+        "anthropic": {
+            "models": {
+                "claude-sonnet-4-5": {
+                    "id": "claude-sonnet-4-5",
+                    "name": "Claude Sonnet 4.5",
+                    "family": "claude",
+                    "release_date": "2026-10-15",
+                    "reasoning": true,
+                    "tool_call": true,
+                    "structured_output": true,
+                    "limit": { "context": 200000, "output": 64000 },
+                    "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3 }
+                }
+            }
+        },
+        "openai": {
+            "models": {
+                "gpt-5-mini": {
+                    "id": "gpt-5-mini",
+                    "name": "GPT-5 Mini",
+                    "family": "gpt-5",
+                    "release_date": "2026-08-01",
+                    "reasoning": false,
+                    "tool_call": true,
+                    "structured_output": true,
+                    "limit": { "context": 128000, "output": 16384 },
+                    "cost": { "input": 0.4, "output": 1.6 }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        cache_dir.join("models-cache.json"),
+        serde_json::to_vec(&synthetic_catalog)?,
+    )?;
+
+    let listed = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "models",
+            "list",
+            "--provider",
+            "anthropic",
+            "--reasoning",
+            "--tools",
+            "--min-context",
+            "150000",
+            "--max-input-cost",
+            "5.0",
+        ],
+    )?;
+    assert!(
+        listed.status.success(),
+        "models list failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(list_json["ok"], true);
+    assert_eq!(list_json["scope"], "local_model_catalog");
+    assert_eq!(list_json["network_requests"], 0);
+    assert_eq!(list_json["cache_present"], true);
+    assert_eq!(list_json["total_matching"], 1);
+    assert_eq!(list_json["models"][0]["id"], "claude-sonnet-4-5");
+
+    let dry_refresh = run(
+        home.path(),
+        &["--offline", "--dry-run", "--json", "models", "refresh"],
+    )?;
+    assert!(dry_refresh.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry_refresh.stdout)?;
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["url"], "https://models.dev/api.json");
+
+    assert_eq!(
+        run(home.path(), &["--offline", "--json", "models", "refresh"])?
+            .status
+            .code(),
+        Some(3)
+    );
+    assert_eq!(
+        run(home.path(), &["--no-save", "--json", "models", "refresh"])?
+            .status
+            .code(),
+        Some(3)
+    );
+    assert_eq!(
+        run(home.path(), &["--offline", "--json", "models", "verify"])?
+            .status
+            .code(),
+        Some(3)
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server = thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    let feed = home.path().join("loopback-feed.json");
+    let target_url = format!("http://{addr}/v1/models");
+    std::fs::write(
+        &feed,
+        serde_json::to_vec(&serde_json::json!({
+            "providers": [{
+                "label": "Loopback AI",
+                "url": target_url,
+                "active": true,
+                "models": ["loop-pro"],
+                "model_specs": [{
+                    "id": "loop-pro",
+                    "name": "Loopback Pro",
+                    "context_window": 256000,
+                    "max_output": 32768,
+                    "reasoning": true,
+                    "tool_call": true,
+                    "cost": { "input": 1.5, "output": 6.0 }
+                }]
+            }]
+        }))?,
+    )?;
+    let verified = run(
+        home.path(),
+        &[
+            "--json",
+            "--targets-json",
+            &feed.display().to_string(),
+            "--max-ping",
+            "5000",
+            "models",
+            "verify",
+            "--allow-local",
+            "--allow-insecure-http",
+            "--count",
+            "2",
+            "--reasoning",
+        ],
+    )?;
+    drop(server);
+    assert!(
+        verified.status.success(),
+        "models verify failed: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let v_json: Value = serde_json::from_slice(&verified.stdout)?;
+    assert_eq!(v_json["ok"], true);
+    assert_eq!(v_json["scope"], "edge_transport_and_catalog_metadata");
+    assert_eq!(v_json["measures_inference"], false);
+    assert_eq!(v_json["verified"][0]["provider"], "Loopback AI");
+    assert_eq!(v_json["verified"][0]["transport_ok"], true);
+    assert_eq!(
+        v_json["verified"][0]["verified_models"][0]["id"],
+        "loop-pro"
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::thread;
+
+    let home = tempfile::tempdir()?;
+    let cache_dir = home.path().join(".wirepulse");
+    std::fs::create_dir_all(&cache_dir)?;
+    std::fs::write(
+        cache_dir.join("models-cache.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "anthropic": {
+                "models": {
+                    "claude-opus-4": {
+                        "id": "claude-opus-4",
+                        "name": "Claude Opus 4",
+                        "release_date": "2026-11-01",
+                        "reasoning": true,
+                        "tool_call": true,
+                        "limit": { "context": 200000, "output": 32000 },
+                        "cost": { "input": 15.0, "output": 75.0 }
+                    }
+                }
+            }
+        }))?,
+    )?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--offline", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"models_list","arguments":{"provider":"anthropic","reasoning":true}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"speed_routes","arguments":{"size_mb":50}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"endpoint_probe","arguments":{"preset":"ai"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"models_refresh","arguments":{"dry_run":true}}}),
+        ];
+        for req in requests {
+            writeln!(stdin, "{req}")?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "mcp stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wirepulse");
+    assert_eq!(
+        lines[2]["result"]["tools"].as_array().map(Vec::len),
+        Some(7)
+    );
+    assert_eq!(lines[3]["result"]["isError"], false);
+    assert_eq!(
+        lines[3]["result"]["structuredContent"]["models"][0]["id"],
+        "claude-opus-4"
+    );
+    assert_eq!(lines[4]["result"]["isError"], false);
+    assert_eq!(lines[5]["result"]["isError"], true);
+    assert_eq!(lines[6]["result"]["isError"], false);
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server = thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    let mut probe_child = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "mcp",
+            "--allow-probes",
+            "--allow-local",
+            "--allow-insecure-http",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = probe_child.stdin.take() {
+        let target = format!("http://{addr}/v1/models");
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "models_verify",
+                "arguments": { "targets": [target], "count": 2 }
+            }
+        });
+        writeln!(stdin, "{req}")?;
+    }
+    let probe_out = probe_child.wait_with_output()?;
+    drop(server);
+    assert!(probe_out.status.success());
+    let reply: Value = serde_json::from_slice(&probe_out.stdout)?;
+    assert_eq!(reply["result"]["isError"], false);
+    assert_eq!(reply["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        reply["result"]["structuredContent"]["verified"][0]["transport_ok"],
+        true
+    );
+    Ok(())
+}

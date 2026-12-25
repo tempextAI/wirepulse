@@ -2,7 +2,7 @@
 # Usage: pwsh -File packaging/install.ps1 [-Version 1.0.0] [-InstallDir "$env:LOCALAPPDATA\WirePulse\bin"]
 param(
     [string]$Version = "1.0.0",
-    [string]$Repo = "TempextAI/wirepulse",
+    [string]$Repo = "tempextAI/wirepulse",
     [string]$InstallDir = "$env:LOCALAPPDATA\WirePulse\bin"
 )
 

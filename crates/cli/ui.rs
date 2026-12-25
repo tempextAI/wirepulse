@@ -7,7 +7,10 @@ use crate::{
     quality::{self, Insights, Ranges},
     routes,
 };
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use tokio::{sync::watch, task::JoinHandle};
 use wirepulse_core::{
     DEFAULT_PROBE_SAMPLES, Grant, MAX_PROBE_TARGETS, Measurement, ProbeGrant, ProbeOutcome,
@@ -423,6 +426,7 @@ impl App {
     fn record(&mut self, run: Run) {
         self.history.insert(0, run);
         self.history.truncate(500);
+        self.history.shrink_to(500);
         self.view.selected = 0;
     }
     fn request_save(&mut self) {
@@ -457,14 +461,18 @@ impl App {
         self.view.status = "Result saved".into();
         Ok(())
     }
-    async fn tick(&mut self) -> Result<()> {
-        self.tick_probe().await?;
+    async fn tick(&mut self) -> Result<bool> {
+        let mut dirty = self.tick_probe().await?;
         let Some(active) = self.active.as_mut() else {
-            return Ok(());
+            return Ok(dirty);
         };
         if active.task.is_finished() {
             let mut finished = self.active.take().ok_or("Missing completed transfer")?;
-            match (&mut finished.task).await? {
+            let result = match (&mut finished.task).await {
+                Ok(inner) => inner,
+                Err(_) => Err("Transfer task stopped unexpectedly".into()),
+            };
+            match result {
                 Ok(data) => {
                     self.finish(data, finished.private)?;
                     let samples = finished.progress.borrow();
@@ -477,7 +485,7 @@ impl App {
                     self.clear_readings();
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
         if active.progress.has_changed().unwrap_or(true) {
             let p = active.progress.borrow_and_update().clone();
@@ -494,8 +502,9 @@ impl App {
             self.view.upload_mbps = p.upload_mbps;
             self.view.down_samples = p.down_samples;
             self.view.up_samples = p.up_samples;
+            dirty = true;
         }
-        Ok(())
+        Ok(dirty)
     }
     fn request_clear(&mut self) -> Result<()> {
         if self.active.is_some() {
@@ -1178,20 +1187,23 @@ impl App {
         Ok(())
     }
 
-    async fn tick_probe(&mut self) -> Result<()> {
+    async fn tick_probe(&mut self) -> Result<bool> {
         let Some(active) = self.active_probe.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         if !active.task.is_finished() {
-            return Ok(());
+            return Ok(false);
         }
         let mut finished = self
             .active_probe
             .take()
             .ok_or("Missing completed endpoint probe")?;
-        let outcome = (&mut finished.task).await?;
+        let outcome = match (&mut finished.task).await {
+            Ok(inner) => inner,
+            Err(_) => Err("Probe task stopped unexpectedly".into()),
+        };
         let Some(ep) = &mut self.view.endpoints else {
-            return Ok(());
+            return Ok(false);
         };
         ep.running = false;
         match outcome {
@@ -1243,7 +1255,7 @@ impl App {
                 ep.status = format!("Probe failed: {err}");
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn open_provider_models(&mut self) -> bool {
@@ -1547,19 +1559,44 @@ pub async fn run(
     harness_kind: Option<HarnessKind>,
 ) -> Result<()> {
     let mut app = App::open_with_feed(settings, feed_targets, harness_kind)?;
+    const MAX_QUEUED_KEYS_PER_FRAME: usize = 32;
+    const IDLE_TRIM_INTERVAL: Duration = Duration::from_secs(60);
     let mut dashboard = Dashboard::open()?;
+    let mut dirty = true;
+    let mut idle_since = Instant::now();
     loop {
-        app.tick().await?;
-        dashboard.draw(&app.view)?;
+        dashboard.poll_output()?;
+        if app.tick().await? || dashboard.needs_resize() {
+            dirty = true;
+        }
+        if dirty {
+            dashboard.draw(&app.view)?;
+            dirty = false;
+            idle_since = Instant::now();
+        } else if idle_since.elapsed() >= IDLE_TRIM_INTERVAL {
+            dashboard.trim_idle();
+            wirepulse_core::trim_idle_caches();
+            idle_since = Instant::now();
+        }
         let delay = Duration::from_millis(if app.active.is_some() || app.active_probe.is_some() {
             50
         } else {
-            1000
+            100
         });
-        if let Some(key) = tokio::task::block_in_place(|| dashboard.poll(delay))?
-            && !app.input(key)?
-        {
-            return Ok(());
+        if let Some(first) = tokio::task::block_in_place(|| dashboard.poll(delay))? {
+            if !app.input(first)? {
+                return Ok(());
+            }
+            dirty = true;
+            for _ in 0..MAX_QUEUED_KEYS_PER_FRAME {
+                let Some(next) = tokio::task::block_in_place(|| dashboard.poll(Duration::ZERO))?
+                else {
+                    break;
+                };
+                if !app.input(next)? {
+                    return Ok(());
+                }
+            }
         }
     }
 }

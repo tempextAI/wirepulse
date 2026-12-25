@@ -32,8 +32,8 @@ fn size(input: &str) -> std::result::Result<u32, String> {
 #[command(
     name = "wirepulse",
     version,
-    about = "WirePulse — latency, download and upload in your terminal",
-    after_help = "Without a command, open the dashboard. R starts a test. Nothing saves automatically by default. W saves one completed result. A one-shot output flag also starts a test unless used with a command, history or diagnostics."
+    about = "WirePulse — terminal speed, AI endpoint quality, model verification, and MCP server",
+    after_help = "Without a command, open the dashboard. R starts a test, N opens providers and models. Use `models` and `mcp` for agent workflows. Nothing saves automatically by default. W saves one completed result."
 )]
 pub struct Options {
     #[command(subcommand)]
@@ -235,6 +235,104 @@ impl From<ProbePresetArg> for ProbePreset {
     }
 }
 
+#[derive(Args, Default)]
+pub struct ModelFilterArgs {
+    /// Filter by provider ID or substring (for example `anthropic`, `openai`, `google`).
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+    /// Match model ID, display name, or family substring.
+    #[arg(long, value_name = "TEXT")]
+    pub query: Option<String>,
+    /// Require at least this context window in tokens.
+    #[arg(long, value_name = "TOKENS")]
+    pub min_context: Option<u64>,
+    /// Require per-1M-token USD input cost at or below this value.
+    #[arg(long, value_name = "USD")]
+    pub max_input_cost: Option<f64>,
+    /// Keep only models marked as supporting reasoning.
+    #[arg(long)]
+    pub reasoning: bool,
+    /// Keep only models marked as supporting tool calling.
+    #[arg(long)]
+    pub tools: bool,
+    /// Keep only models marked as supporting structured JSON output.
+    #[arg(long)]
+    pub structured: bool,
+    /// Keep only open-weights models.
+    #[arg(long)]
+    pub open_weights: bool,
+    /// Maximum model entries to return (1–500).
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=500))]
+    pub limit: u16,
+}
+
+#[derive(Args)]
+pub struct ModelsListArgs {
+    #[command(flatten)]
+    pub filter: ModelFilterArgs,
+}
+
+#[derive(Args)]
+pub struct ModelsVerifyArgs {
+    /// Optional target hostnames or HTTPS URLs (defaults to `--preset ai` when omitted).
+    pub targets: Vec<String>,
+    /// Built-in transparent target group (`ai` or `dev`). Preview offline with --dry-run.
+    #[arg(long, value_enum)]
+    pub preset: Option<ProbePresetArg>,
+    /// Named target list defined under `probe_sets` in config.json.
+    #[arg(long, value_name = "NAME")]
+    pub set: Option<String>,
+    /// Number of HTTP HEAD samples per target (1–30).
+    #[arg(long, default_value_t = DEFAULT_PROBE_SAMPLES, value_parser = clap::value_parser!(u8).range(1..=30))]
+    pub count: u8,
+    /// Run a bounded OS hop trace (traceroute/tracert) per target after connecting.
+    #[arg(long)]
+    pub hops: bool,
+    /// Download fresh models.dev metadata on demand before verifying endpoints.
+    #[arg(long)]
+    pub refresh: bool,
+    /// Permit loopback and RFC 1918 / CGNAT targets (link-local metadata stays blocked).
+    #[arg(long)]
+    pub allow_local: bool,
+    /// Permit plaintext http:// targets (HTTPS is required by default).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+    #[command(flatten)]
+    pub filter: ModelFilterArgs,
+}
+
+#[derive(Subcommand)]
+pub enum ModelsAction {
+    /// List and filter current models from local non-secret catalogues (offline).
+    List(Box<ModelsListArgs>),
+    /// Explicitly download the current models.dev catalogue on demand into the local cache.
+    Refresh,
+    /// Verify endpoint transport QoS alongside current model metadata.
+    Verify(Box<ModelsVerifyArgs>),
+}
+
+#[derive(Args)]
+pub struct ModelsCommand {
+    #[command(subcommand)]
+    pub action: Option<ModelsAction>,
+}
+
+#[derive(Args)]
+pub struct McpCommand {
+    /// Permit `endpoint_probe` and `models_verify` MCP tools to send bounded credential-free HEAD probes.
+    #[arg(long)]
+    pub allow_probes: bool,
+    /// Permit `models_refresh` MCP tool to update the local models.dev cache on demand.
+    #[arg(long)]
+    pub allow_refresh: bool,
+    /// Permit loopback and RFC 1918 / CGNAT probe targets inside MCP probe tools.
+    #[arg(long)]
+    pub allow_local: bool,
+    /// Permit plaintext http:// probe targets inside MCP probe tools.
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+}
+
 #[derive(Subcommand)]
 pub enum Action {
     /// Run a speed test. Also available as --cli.
@@ -262,6 +360,10 @@ pub enum Action {
         #[arg(long)]
         allow_insecure_http: bool,
     },
+    /// Query cached model specifications, refresh models.dev on demand, or verify endpoints and models together.
+    Models(Box<ModelsCommand>),
+    /// Run a stdio JSON-RPC 2.0 MCP server exposing offline speed/model tools and opt-in endpoint verification.
+    Mcp(Box<McpCommand>),
     /// List test routes using the local time zone. Never contacts a provider.
     Routes,
     /// List or maintain saved tests, most recent first.

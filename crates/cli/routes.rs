@@ -113,6 +113,31 @@ pub fn menu(current: Route, size: u32, private: bool) -> Result<RouteMenu> {
     })
 }
 
+pub fn routes_json(current: Route, size: u32, private: bool) -> Result<serde_json::Value> {
+    let p = plan(current, size, private)?;
+    let routes: Vec<_> = p
+        .choices
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "label": item.label,
+                "suggested": item.suggested,
+                "download_host": item.download,
+                "upload_host": item.upload,
+                "down_mb": size,
+                "up_mb": item.up_mb,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "basis": p.basis,
+        "selected_route": p.current,
+        "routes": routes,
+    }))
+}
+
 pub fn list(settings: &Settings, structured: bool) -> Result<()> {
     let p = plan(settings.route, settings.size, settings.private)?;
     if structured {

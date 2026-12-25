@@ -196,6 +196,7 @@ pub struct Dashboard {
     renderer: TerminalRenderer,
     colors: ColorSupport,
     input: input::Input,
+    scratch: render::Scratch,
 }
 
 /// Color depth of this terminal without `NO_COLOR`, by the renderer's own rules.
@@ -250,7 +251,23 @@ impl Dashboard {
             renderer,
             colors,
             input,
+            scratch: render::Scratch::default(),
         })
+    }
+
+    /// True when the terminal dimensions changed since the last frame.
+    pub fn needs_resize(&self) -> bool {
+        terminal_size().is_ok_and(|size| size != self.renderer.size())
+    }
+
+    /// Release oversized scratch allocations after an idle period.
+    pub fn trim_idle(&mut self) {
+        self.scratch.trim_idle();
+    }
+
+    /// Pump the background terminal writer thread so coalesced frames flush promptly.
+    pub fn poll_output(&mut self) -> io::Result<()> {
+        self.renderer.poll_output()
     }
 
     pub fn draw(&mut self, view: &View) -> io::Result<()> {
@@ -261,10 +278,12 @@ impl Dashboard {
         }
         self.renderer.set_color_support(if view.no_color {
             ColorSupport::None
+        } else if self.colors == ColorSupport::None {
+            ColorSupport::Basic
         } else {
             self.colors
         })?;
-        render::paint(&mut self.renderer, view);
+        render::paint_with_scratch(&mut self.renderer, &mut self.scratch, view);
         self.renderer.present()
     }
 

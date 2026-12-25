@@ -6,16 +6,18 @@
 //! modalities, reasoning/effort options, temperature settability, tool support,
 //! compat flags). Never reads credential files or deserializes secret fields.
 
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     env,
-    fs::File,
-    io::Read,
+    fs::{self, File},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
-use wirepulse_core::{MAX_TARGET_MODELS, ModelCost, ModelSpec};
+use wirepulse_core::{MAX_TARGET_MODELS, ModelCatalogEntry, ModelCost, ModelFilter, ModelSpec};
 
 const MAX_OPENCODE_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOCAL_OVERRIDE_BYTES: usize = 4 * 1024 * 1024;
@@ -39,6 +41,171 @@ pub struct ModelCatalog {
     by_model_norm: BTreeMap<String, FallbackEntry>,
 }
 
+/// Default local cache file written only when a user or agent runs `wirepulse models refresh`.
+pub fn local_cache_path() -> Option<PathBuf> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())?;
+    Some(home.join(".wirepulse").join("models-cache.json"))
+}
+
+/// Count providers and models in a models.dev JSON payload.
+pub fn raw_catalog_stats(bytes: &[u8]) -> std::result::Result<(usize, usize), &'static str> {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
+        return Err("invalid models.dev JSON");
+    };
+    let mut providers = 0usize;
+    let mut models = 0usize;
+    for prov_val in root.values() {
+        if let Some(m) = prov_val.get("models").and_then(Value::as_object)
+            && !m.is_empty()
+        {
+            providers += 1;
+            models += m.len();
+        }
+    }
+    Ok((providers, models))
+}
+
+/// Validate and atomically save a fresh `models.dev` JSON catalogue (`0600`, symlink refusal).
+pub fn write_refreshed_cache(bytes: &[u8]) -> std::result::Result<PathBuf, String> {
+    if bytes.len() > MAX_OPENCODE_CATALOG_BYTES {
+        return Err("Catalogue exceeds the 16 MiB limit".into());
+    }
+    let (providers, models) = raw_catalog_stats(bytes).map_err(str::to_owned)?;
+    if providers == 0 || models == 0 {
+        return Err("Catalogue JSON contains no provider models".into());
+    }
+    let target = local_cache_path().ok_or_else(|| "No home directory".to_owned())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Invalid local cache path".to_owned())?;
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if !meta.file_type().is_dir() {
+            return Err("Cache directory cannot be a symbolic link or non-directory".into());
+        }
+    } else {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
+            .map_err(|e| format!("Cannot create cache directory: {e}"))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && !meta.file_type().is_file()
+    {
+        return Err("Local model cache path cannot be a symbolic link".into());
+    }
+    let tmp_name = format!(
+        ".models-cache.{}.{}.tmp",
+        std::process::id(),
+        Timestamp::now().as_nanosecond()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Cannot create temporary cache file: {e}"))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _removed = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing local model cache: {err}"));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _removed = fs::remove_file(&tmp_path);
+        return Err(format!("Failed installing local model cache: {err}"));
+    }
+    Ok(target)
+}
+
+/// Inspect presence and modification timestamp of `~/.wirepulse/models-cache.json`.
+pub fn cache_metadata() -> (Option<PathBuf>, bool, Option<String>, Vec<&'static str>) {
+    let mut sources = Vec::new();
+    let path = local_cache_path();
+    let mut present = false;
+    let mut updated = None;
+    if let Some(p) = &path
+        && let Ok(meta) = fs::symlink_metadata(p)
+        && meta.file_type().is_file()
+    {
+        present = true;
+        sources.push("local models-cache.json");
+        updated = meta
+            .modified()
+            .ok()
+            .and_then(|t| Timestamp::try_from(t).ok())
+            .map(|ts| ts.to_string());
+    }
+    if let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let xdg_cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".cache"));
+        if fs::symlink_metadata(xdg_cache.join("opencode").join("models.json"))
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            sources.push("opencode models.json");
+        }
+        if fs::symlink_metadata(home.join(".wirepulse").join("models.json"))
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            sources.push("wirepulse models.json");
+        }
+    }
+    (path, present, updated, sources)
+}
+
+/// Strict `YYYY-MM-DD` or `YYYY-MM` release date validation.
+pub fn release_date(spec: &ModelSpec) -> Option<&str> {
+    let date = spec.release_date.as_deref()?.trim();
+    let bytes = date.as_bytes();
+    if bytes.len() != 7 && bytes.len() != 10 {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-') {
+        return None;
+    }
+    let year: u16 = date.get(0..4)?.parse().ok()?;
+    let month: u8 = date.get(5..7)?.parse().ok()?;
+    if !(1000..=2999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    if bytes.len() == 10 {
+        if bytes.get(7) != Some(&b'-') {
+            return None;
+        }
+        let day: u8 = date.get(8..10)?.parse().ok()?;
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+    }
+    Some(date)
+}
+
+/// Canonical `models.dev` key for a provider whose public list matches what it serves.
+pub fn public_list_key(provider: &str) -> Option<&str> {
+    match provider {
+        "moonshot" | "moonshotai" => Some("moonshotai"),
+        "anthropic" | "openai" | "google" | "google-vertex" | "xai" | "deepseek" | "groq"
+        | "mistral" | "openrouter" | "meta" | "github-copilot" => Some(provider),
+        _ => None,
+    }
+}
+
 impl ModelCatalog {
     /// Load non-secret model metadata from standard local cache paths.
     /// Missing, symlinked, unreadable, oversized, or malformed files are
@@ -46,7 +213,8 @@ impl ModelCatalog {
     ///
     /// Precedence (lowest -> highest):
     /// 1. `models.dev` cache (`$XDG_CACHE_HOME/opencode/models.json`)
-    /// 2. Optional user overrides (`~/.wirepulse/models.json`)
+    /// 2. On-demand refreshed cache (`~/.wirepulse/models-cache.json`)
+    /// 3. Optional user overrides (`~/.wirepulse/models.json`)
     pub fn load_local() -> Self {
         let mut catalog = Self::default();
         let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
@@ -65,12 +233,73 @@ impl ModelCatalog {
             catalog.ingest_opencode_catalog(&bytes);
         }
 
+        let refreshed_cache = home.join(".wirepulse").join("models-cache.json");
+        if let Some(bytes) = read_regular_file_capped(&refreshed_cache, MAX_OPENCODE_CATALOG_BYTES)
+        {
+            catalog.ingest_opencode_catalog(&bytes);
+        }
+
         let local_models = home.join(".wirepulse").join("models.json");
         if let Some(bytes) = read_regular_file_capped(&local_models, MAX_LOCAL_OVERRIDE_BYTES) {
             catalog.ingest_local_models(&bytes);
         }
 
         catalog
+    }
+
+    /// Return filtered catalog entries ordered newest-first, deduplicating
+    /// canonical aliases under the same provider.
+    pub fn list_entries(&self, filter: &ModelFilter) -> (usize, Vec<ModelCatalogEntry>) {
+        let mut seen = BTreeSet::new();
+        let mut matched = Vec::new();
+        for ((provider, _), spec) in &self.by_provider {
+            let dedup_key = (provider.as_str(), spec.id.to_ascii_lowercase());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            if !filter.matches_provider(provider) || !filter.matches(spec) {
+                continue;
+            }
+            matched.push(ModelCatalogEntry {
+                provider: provider.clone(),
+                spec: spec.clone(),
+            });
+        }
+        matched.sort_by(|a, b| {
+            Reverse(release_date(&a.spec))
+                .cmp(&Reverse(release_date(&b.spec)))
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.spec.id.cmp(&b.spec.id))
+        });
+        let total = matched.len();
+        matched.truncate(filter.capped_limit());
+        (total, matched)
+    }
+
+    /// Return all model IDs currently indexed for one canonical provider, newest first.
+    pub fn models_for_provider(&self, provider_id: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut specs = Vec::new();
+        for candidate in provider_lookup_order(provider_id) {
+            for ((prov, _), spec) in &self.by_provider {
+                if prov == &candidate && seen.insert(spec.id.to_ascii_lowercase()) {
+                    specs.push(spec);
+                }
+            }
+            if !specs.is_empty() {
+                break;
+            }
+        }
+        specs.sort_by(|a, b| {
+            Reverse(release_date(a))
+                .cmp(&Reverse(release_date(b)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        specs
+            .into_iter()
+            .take(MAX_TARGET_MODELS)
+            .map(|s| s.id.clone())
+            .collect()
     }
 
     /// Build enriched `ModelSpec` entries for every discovered model ID under a

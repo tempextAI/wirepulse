@@ -93,8 +93,25 @@ impl Line {
     }
 }
 
+/// Reusable per-frame scratch buffers retained on [`crate::Dashboard`] so warm
+/// redraws avoid repeated heap allocations for braille grids.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    pub(crate) braille_dots: Vec<u8>,
+}
+
+impl Scratch {
+    const IDLE_DOTS_CAP: usize = 2048;
+
+    pub(crate) fn trim_idle(&mut self) {
+        self.braille_dots.clear();
+        self.braille_dots.shrink_to(Self::IDLE_DOTS_CAP);
+    }
+}
+
 struct Canvas<'a> {
     surface: &'a mut dyn Surface,
+    scratch: &'a mut Scratch,
     c: Palette,
     ascii: bool,
     mono: bool,
@@ -265,7 +282,7 @@ impl Canvas<'_> {
             } else {
                 self.left(
                     caption.below(1).first(row1_w),
-                    "TempextAI",
+                    "tempextAI",
                     Style::fg(c.muted),
                 );
             }
@@ -534,12 +551,19 @@ impl Canvas<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn paint(surface: &mut dyn Surface, view: &View) {
+    let mut scratch = Scratch::default();
+    paint_with_scratch(surface, &mut scratch, view);
+}
+
+pub(super) fn paint_with_scratch(surface: &mut dyn Surface, scratch: &mut Scratch, view: &View) {
     let (w, h) = surface.size();
     let c = Palette::for_theme(view.theme);
     surface.fill_rect(Rect::new(0, 0, w, h), c.base);
     let mut canvas = Canvas {
         surface,
+        scratch,
         c,
         ascii: view.ascii,
         mono: view.no_color,

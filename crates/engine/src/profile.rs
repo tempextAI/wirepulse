@@ -178,8 +178,11 @@ pub(super) fn connection(profile: &mut Profile, response: &Response, private: bo
     // Use the actual socket route, not the first enumerated interface or a
     // second connection to an unrelated DNS service.
     profile.lan_ip.clear();
+    profile.lan_ip.shrink_to_fit();
     profile.iface.clear();
+    profile.iface.shrink_to_fit();
     profile.vpn.clear();
+    profile.vpn.shrink_to_fit();
     let Some(socket) = response.extensions().get::<HttpInfo>() else {
         return;
     };

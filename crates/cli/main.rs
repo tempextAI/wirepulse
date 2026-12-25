@@ -2,6 +2,8 @@
 mod catalog;
 mod harness;
 mod history;
+mod mcp;
+mod models_cmd;
 mod options;
 mod probe;
 mod quality;
@@ -171,6 +173,8 @@ fn check_transport_and_doctor(
     args: &Options,
     is_doctor: bool,
     is_probe: bool,
+    is_models: bool,
+    is_mcp: bool,
     is_one_shot: bool,
 ) -> Result<()> {
     if args.proxy.is_some() && args.use_env_proxy {
@@ -196,28 +200,32 @@ fn check_transport_and_doctor(
         && !is_doctor
         && matches!(args.output.chosen(), None | Some(Format::Tui));
     if let Some(feed) = &args.targets_json {
-        if !is_probe && !is_tui_launch {
-            return Err("--targets-json applies only to probe or the interactive dashboard".into());
+        if !is_probe && !is_models && !is_tui_launch {
+            return Err(
+                "--targets-json applies only to probe, models, or the interactive dashboard".into(),
+            );
         }
-        if !is_probe && feed.as_os_str() == "-" {
+        if !is_probe && !is_models && feed.as_os_str() == "-" {
             return Err(
                 "--targets-json - (stdin) cannot be used with the interactive dashboard; pass a JSON file path"
                     .into(),
             );
         }
     }
-    if args.harness.is_some() && !is_probe && !is_tui_launch {
-        return Err("--harness applies only to probe or the interactive dashboard".into());
+    if args.harness.is_some() && !is_probe && !is_models && !is_tui_launch {
+        return Err("--harness applies only to probe, models, or the interactive dashboard".into());
     }
     if has_transport
         && !is_doctor
         && !is_probe
+        && !is_models
+        && !is_mcp
         && !is_one_shot
         && !allowed_none
         && !matches!(args.command, Some(Action::Run | Action::Config { .. }))
     {
         return Err(
-            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, probe, doctor and config"
+            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, probe, models, mcp, doctor and config"
                 .into(),
         );
     }
@@ -229,12 +237,15 @@ fn check_route_and_sla(
     is_one_shot: bool,
     is_history: bool,
     is_prune: bool,
-    is_probe: bool,
+    is_probe_like: bool,
 ) -> Result<()> {
-    if args.sla.any() && (!is_one_shot && !is_history && !is_probe || is_prune) {
-        return Err("Threshold assertions apply only to one-shot runs, probes and history".into());
+    if args.sla.any() && (!is_one_shot && !is_history && !is_probe_like || is_prune) {
+        return Err(
+            "Threshold assertions apply only to one-shot runs, probes, models verify and history"
+                .into(),
+        );
     }
-    if is_probe
+    if is_probe_like
         && (args.sla.min_down.is_some()
             || args.sla.min_up.is_some()
             || args.sla.max_loaded_delta.is_some())
@@ -289,13 +300,19 @@ fn check_measurement(args: &Options) -> Result<()> {
     let format = args.output.chosen();
     let is_doctor = args.doctor || matches!(args.command, Some(Action::Doctor));
     let is_probe = matches!(args.command, Some(Action::Probe { .. }));
+    let is_models = matches!(args.command, Some(Action::Models(_)));
+    let is_models_verify = matches!(
+        args.command,
+        Some(Action::Models(ref cmd)) if matches!(cmd.action, Some(crate::options::ModelsAction::Verify(_)))
+    );
+    let is_mcp = matches!(args.command, Some(Action::Mcp(_)));
     let is_one_shot = args.cli
         || matches!(args.command, Some(Action::Run))
         || (args.command.is_none()
             && args.history.is_none()
             && !args.doctor
             && format.is_some_and(|f| f != Format::Tui));
-    check_transport_and_doctor(args, is_doctor, is_probe, is_one_shot)?;
+    check_transport_and_doctor(args, is_doctor, is_probe, is_models, is_mcp, is_one_shot)?;
     if args.stream && ((!is_one_shot && !is_probe) || format != Some(Format::Ndjson)) {
         return Err("--stream requires --ndjson on a one-shot run or probe".into());
     }
@@ -307,7 +324,13 @@ fn check_measurement(args: &Options) -> Result<()> {
     if args.csv_full && format != Some(Format::Csv) {
         return Err("--csv-full requires --csv".into());
     }
-    check_route_and_sla(args, is_one_shot, is_history, is_prune, is_probe)
+    check_route_and_sla(
+        args,
+        is_one_shot,
+        is_history,
+        is_prune,
+        is_probe || is_models_verify,
+    )
 }
 
 fn check_modes(args: &Options) -> Result<()> {
@@ -588,6 +611,14 @@ async fn local(args: &Options) -> Result<ExitCode> {
             allow_insecure_http: *allow_insecure_http,
         };
         return probe::run(args, &settings, &probe_args).await;
+    }
+    if let Some(Action::Models(cmd)) = args.command.as_ref() {
+        let settings = Settings::load_without_prefs(args)?;
+        return models_cmd::run(args, &settings, cmd).await;
+    }
+    if let Some(Action::Mcp(cmd)) = args.command.as_ref() {
+        let settings = Settings::load_without_prefs(args)?;
+        return mcp::run(args, &settings, cmd).await;
     }
     let settings = Settings::load(args)?;
     if matches!(

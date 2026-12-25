@@ -1,37 +1,60 @@
 ![WirePulse](assets/banner.svg)
 
-`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `138 workspace tests` · `0 copyleft-only dependencies` · `6.93 MB macOS arm64 binary`
+`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `188 workspace tests` · `138 headless tests` · `0 copyleft-only dependencies` · `5.90 MB macOS arm64 binary`
 
-WirePulse measures latency, jitter, download speed, upload speed, and latency under load from your terminal. Opening the dashboard never transfers test data or creates files. You choose the route, IP family, and payload budget before every run, keep results in local SQLite only when you approve, and enforce network budgets in scripts with structured JSON, NDJSON streams, and CI/SLA exit codes.
+WirePulse measures terminal latency, jitter, throughput, and latency under load alongside credential-free AI endpoint quality (`transport_qos`), model verification, on-demand `models.dev` catalogue updates, and a read-only-by-default stdio MCP server. Opening the dashboard or querying models offline never transfers test data or creates files. You choose the route, IP family, and payload budget before every live run, keep results in local SQLite only when you approve, and enforce network budgets in scripts and AI agents with JSON, NDJSON streams, MCP tools, and CI/SLA exit codes.
 
-[Demo & Screenshots](#demo-and-screenshots) · [Capabilities](#capabilities) · [Architecture](#architecture) · [Footprint](#verified-footprint) · [Installation](#installation) · [Getting Started](#getting-started) · [CLI Reference](guides/cli.md) · [Rust SDK](#rust-sdk) · [Verification](#verification)
+[Demo and Screenshots](#demo-and-screenshots) · [Agent Verification & MCP](#agent-verification-and-mcp) · [Capabilities](#capabilities) · [Architecture](#architecture) · [Verified Footprint](#verified-footprint) · [Installation](#installation) · [Getting Started](#getting-started) · [Models & Agents](guides/models-and-agents.md) · [MCP Guide](guides/mcp.md) · [Rust SDK](guides/sdk.md) · [Releases](guides/releases.md) · [CLI Reference](guides/cli.md) · [Privacy & Storage](guides/privacy-and-storage.md) · [Verification](#verification)
 
 ---
 
 ## Demo and Screenshots
 
-All captures below show the real `wirepulse` dashboard running offline against 12 synthetic SQLite runs (`192.0.2.x` RFC 5737 test addresses). Zero live network data is shown.
+All captures below show the real `wirepulse` binary running offline against 12 synthetic SQLite runs (`192.0.2.x` RFC 5737 test addresses) and an RFC 2606 `--targets-json` feed. Zero live network data is shown.
 
 ### Interactive Walkthrough
 
-![Animated walkthrough of WirePulse cycling through the interactive dashboard, route picker, payload budget selector, run insights, run details, and WCAG AA themes](assets/demo.gif)
+![Animated walkthrough of WirePulse cycling through the interactive dashboard, agent CLI and MCP tools, route picker, payload budget selector, run insights, run details, latency trends, providers, models, model specifications, and WCAG AA themes](assets/demo.gif)
 
-### Visual Tour
+### Visual Tour — Every Dashboard Mode
 
-**Interactive Dashboard (`114 × 36`)** — Selected download (`349.28 Mbps`) is `8.4%` above the median of 11 prior matching runs. Paired download and upload braille plots scale independently alongside full `Route` and `Size` history columns.
+**Interactive Dashboard (`114 × 36`, `default`, `Manual save`)** — Selected download (`349.28 Mbps`) is `8.4%` above the median of 11 prior matching runs. Paired download and upload braille plots scale independently alongside full `Route` and `Size` history columns.
 
 ![Main WirePulse dashboard with latency, download, and upload cards, paired braille speed trends, connection profile, and history table](assets/dashboard.png)
 
-| View | Preview |
+| Mode | Preview |
 | --- | --- |
-| **Compact Layout (`80 × 24`)**<br>Sparklines replace full braille charts while keeping metrics, profile, and history controls on screen. Minimum terminal size is `40 × 12`. | ![Compact 80x24 WirePulse dashboard with dual sparklines](assets/dashboard-compact.png) |
+| **Compact Layout (`80 × 24`)**<br>Sparklines replace full braille charts while keeping metrics, profile, and history controls on screen. | ![Compact 80x24 WirePulse dashboard with dual sparklines](assets/dashboard-compact.png) |
+| **Minimum Terminal (`40 × 12`)**<br>Single-column metrics, active payload budget, and core shortcuts fit inside the minimum `40 × 12` layout without clipping. | ![Minimum 40x12 WirePulse terminal layout showing metrics, payload budget, and shortcuts](assets/dashboard-narrow.png) |
 | **Run Insights (`I`)**<br>Same-route personal baseline (`vs med`), directional hosts, transfer durations, accounted bytes, loaded latency (`+12.0 ms` down / `+71.0 ms` up), and best/median/worst history ranges. | ![Run insights modal showing personal baseline, loaded latency deltas, and history ranges](assets/dashboard-insights.png) |
 | **Route Picker (`E`)**<br>Compare direct Cloudflare against six regional Hetzner + LibreSpeed routes with an offline local time-zone suggestion and zero discovery probes. | ![Route picker modal listing Cloudflare and six regional routes with a local time-zone hint](assets/dashboard-routes.png) |
 | **Run Details (`Enter`)**<br>Scrollable diagnostics and connection profile for any saved or just-completed unsaved test. | ![Run details overlay displaying full profile and timing diagnostics](assets/dashboard-details.png) |
+| **Latency & Jitter Trends (`T`)**<br>Switch idle trend plots between speed (Mbps) and round-trip latency plus jitter (ms). | ![WirePulse dashboard switched to paired latency and jitter trend charts](assets/dashboard-latency.png) |
+| **Privacy Mode (`P`)**<br>Redacts ISP, location, public IP, LAN IP, VPN, edge, and route hints across cards, profile panels, and history. | ![WirePulse dashboard in privacy mode with identifiers redacted and PRIVATE badge](assets/dashboard-privacy.png) |
+| **Providers (`N`)**<br>On-demand edge transport probe overlay supporting built-in presets, custom `probe_sets`, and `--targets-json`. Opening sends zero packets. | ![Providers overlay listing synthetic endpoints in offline preview mode](assets/dashboard-providers.png) |
+| **Provider Models (`N` → `Enter`)**<br>Browse models with context window, max output, per-million token pricing, and capability tags. | ![Provider models overlay showing model IDs, context windows, pricing, and capabilities](assets/dashboard-models.png) |
+| **Model Specifications (`N` → `Enter` → `Enter`)**<br>Scrollable specification sheet with full token limits, cache pricing, reasoning effort levels, and modalities. | ![Model specifications overlay showing full token limits, pricing, and reasoning parameters](assets/dashboard-model-detail.png) |
+| **Agent CLI & Stdio MCP (`models` · `mcp`)**<br>Offline model filtering (`models list`), explicit on-demand refresh previews (`models refresh --dry-run`), AI edge verification (`models verify`), and zero-dependency JSON-RPC 2.0 MCP tool discovery. | ![Terminal capture showing wirepulse models list, models refresh dry-run, models verify dry-run, and stdio MCP tool discovery](assets/cli-models-agent.png) |
+| **Accessible Mode (`--no-color --no-unicode`)**<br>Monochrome ASCII frames and inverse selection indicators for `NO_COLOR` terminals, serial consoles, and screen readers. | ![Accessible monochrome ASCII WirePulse dashboard with --no-color and --no-unicode](assets/dashboard-accessible.png) |
 
-**Eight WCAG AA Themes (`C`)** — Every built-in palette (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) is tested to maintain `>= 4.5:1` text contrast across base, panel, and selection surfaces in 24-bit color. Monochrome (`--no-color`) and ASCII (`--no-unicode`) modes are built in. See the [Themes Guide](guides/themes.md) for contrast ratios and color settings.
+**Eight WCAG AA Themes (`C`)** — Every built-in palette (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) is tested to maintain `>= 4.5:1` text contrast across base, panel, active card, and selection surfaces in 24-bit color. See the [Themes Guide](guides/themes.md) for contrast ratios and color settings.
 
 ![Four WirePulse themes side by side: default, catppuccin, tokyo-night, and solarized-light](assets/themes-gallery.png)
+
+---
+
+## Agent Verification and MCP
+
+![WirePulse agent workflow diagram showing MCP clients, policy gates, local 0600 caches, and opt-in endpoint probes](assets/agent-mcp-flow.svg)
+
+| Surface | Behavior |
+| --- | --- |
+| **Offline model filtering (`wirepulse models list`)** | Filters local `~/.wirepulse/models-cache.json`, OpenCode caches, `~/.wirepulse/models.json`, or `--targets-json` feeds by `--provider`, `--query`, `--min-context`, `--max-input-cost`, `--reasoning`, `--tools`, `--structured`, and `--open-weights` with zero network traffic. |
+| **On-demand catalogue refresh (`wirepulse models refresh`)** | Downloads `https://models.dev/api.json` (`16 MiB` cap, `15 s` timeout, anonymous GET, zero redirects) and writes `~/.wirepulse/models-cache.json` atomically (`0600`, symlink refusal). Preview with `--dry-run`; blocked with exit `3` under `--offline` or `--no-save`. |
+| **Endpoint QoS + model verification (`wirepulse models verify`)** | Pairs single-resolve SSRF-pinned edge probes (DNS, TCP, TLS, HEAD, warm RTT, `p95`, `p99`, loss, `--hops`, `0–100` `transport_qos`) with matching verified model specs (`measures_inference: false`, zero API keys). |
+| **Stdio MCP server (`wirepulse mcp`)** | Zero-dependency JSON-RPC 2.0 server (`64 KiB` line cap, 7 tools) exposing read-only offline tools (`speed_routes`, `speed_history`, `speed_doctor`, `models_list`) by default and fail-closed opt-in network tools (`endpoint_probe`, `models_verify`, `models_refresh`) behind `--allow-probes` and `--allow-refresh`. |
+
+See [Model Verification & Agents](guides/models-and-agents.md), [Stdio MCP Guide](guides/mcp.md), and the [Rust SDK Guide](guides/sdk.md).
 
 ---
 
@@ -43,10 +66,11 @@ All captures below show the real `wirepulse` dashboard running offline against 1
 | **Explicit payload budgets** | Choose `25/10`, `50/20`, or `100/25` MB presets before starting a test. Cancel immediately with `Esc` or `Ctrl-C`. |
 | **Multi-route testing** | Direct Cloudflare plus six regional routes (`hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) pairing Hetzner download hosts with nearby LibreSpeed upload hosts (15 MB upload cap, 64 KiB reply cap). |
 | **Latency under load** | Press **L** or pass `--loaded-latency` on direct Cloudflare to measure bufferbloat with up to 10 zero-byte probes per transfer direction. |
+| **Edge transport probes** | Run `wirepulse probe` or press **N** to split DNS, TCP, TLS, HTTP header, warm keep-alive median, jitter, p95/p99, loss, and `0–100` transport QoS with SSRF IP pinning and zero API keys. |
 | **Personal baselines & insights** | Compare any run against 3–20 earlier runs sharing identical hosts and payload budgets (`vs med`), without mixing unrelated routes. |
-| **Manual-save SQLite history** | Automatic saving is off by default. Press **W** then **Enter** to save one run, use `--save` for automatic writes, or `--no-save` to block all writes. Deletions scrub pages with `PRAGMA secure_delete = ON` and `VACUUM`. |
+| **Manual-save SQLite history** | Automatic saving is off by default. Press **W** then **Enter** to save one run, use `--save` for automatic writes, or `--no-save` to block all writes. Deletions scrub pages with `PRAGMA secure_delete = ON` and `VACUUM`. See [Privacy & Storage](guides/privacy-and-storage.md). |
 | **CI / SLA assertions** | Gate scripts with `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, and `--max-loaded-delta` (exit code `1` on breach). |
-| **Automation & diagnostics** | Export filtered history (`--since`, `--until`, `--route`, `--offset`) as JSON, NDJSON, CSV, or extended `--csv --csv-full`. Stream live progress with `--ndjson --stream`, select `--ipv4`/`--ipv6`, inspect settings provenance with `config show`, and redact bug reports with `support-summary`. |
+| **Automation & diagnostics** | Export filtered history (`--since`, `--until`, `--route`, `--offset`) as JSON, NDJSON, CSV, or `--csv --csv-full`. Stream live progress with `--ndjson --stream`, select `--ipv4`/`--ipv6`, inspect settings provenance with `config show`, audit proxy/CA/dual-stack state with `doctor --agent-env --dual-stack`, and redact bug reports with `support-summary`. |
 
 ---
 
@@ -77,21 +101,21 @@ All measurement, storage, core SDK, and dashboard logic enforces `#![forbid(unsa
 
 ## Verified Footprint
 
-Measured locally on macOS `arm64` (`wirepulse v1.0.0` release binary with full OpenTUI dashboard linked statically, bundled SQLite, and TLS): **6,932,320 bytes** on disk and **8,650,752 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
+Measured locally on macOS `arm64` (release build with full OpenTUI dashboard linked statically, bundled SQLite, TLS, model verification, and stdio MCP server, `opt-level = "s"`, `lto = "fat"`, `strip = "symbols"`, `0` embedded host-path strings): **5,900,080 bytes** on disk (`__text = 4,286,664 bytes`, down `14.9%` from `6,932,320 bytes` in `v1.0.0`) and **9,142,272 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
 
 | Command (`--offline`) | Output bytes | Median wall time |
 | --- | ---: | ---: |
-| `version` | 145 | 6.76 ms |
-| `doctor` | 265 | 6.43 ms |
-| `config show --json` | 1,821 | 6.20 ms |
-| `routes --json` | 2,297 | 7.01 ms |
+| `version` | 145 | 10.20 ms |
+| `doctor` | 349 | 10.61 ms |
+| `config show --json` | 2,101 | 11.05 ms |
+| `routes --json` | 2,297 | 13.87 ms |
 
 ```mermaid
 xychart-beta
-    title "WirePulse v1.0.0 offline command latency (macOS arm64, median of 11 runs)"
+    title "WirePulse offline command latency (macOS arm64, median of 11 runs)"
     x-axis [version, doctor, config-show, routes]
-    y-axis "Median ms" 0 --> 12
-    bar [6.76, 6.43, 6.20, 7.01]
+    y-axis "Median ms" 0 --> 18
+    bar [10.20, 10.61, 11.05, 13.87]
 ```
 
 ---
@@ -175,10 +199,10 @@ Run a live measurement only when you are ready to transfer your chosen data budg
 wirepulse
 
 # Run one CLI test and stream live NDJSON progress over IPv4
-wirepulse run --size 25 --ipv4 --ndjson --stream
+wirepulse run --size 25 --ipv4 --ndjson --stream | python3 examples/ndjson_stream_parse.py
 
 # Gate a CI or network health check against SLA thresholds (exit 1 on breach)
-wirepulse run --size 25 --json --min-down 100 --min-up 20 --max-ping 35
+./examples/sla_gate.sh
 
 # Probe API or registry edge transport latency (DNS/cold/warm HEAD, zero API keys)
 wirepulse probe --preset dev --count 5 --max-ping 150
@@ -198,7 +222,7 @@ wirepulse --offline support-summary
 | `R` / `Esc` | Start a test or cancel an active transfer. |
 | `S` | Cycle payload presets (`25/10`, `50/20`, `100/25` MB) while idle. |
 | `E` | Open the route picker (`Enter` selects without running, `Esc` cancels). |
-| `N` | Open the Providers view to probe API endpoints on demand and browse models (`Esc` closes). |
+| `N` | Open the Providers view to probe API endpoints on demand and browse models (`Enter` opens models, `Tab` switches sets, `Esc` closes). |
 | `L` | Toggle latency under load (direct Cloudflare only). |
 | `I` | Open run insights (`↑`/`↓` to scroll, `Esc` to close). |
 | `Enter` | Inspect full details of the selected or unsaved run (`PageUp`/`PageDown` to scroll). |
@@ -218,7 +242,7 @@ Embed `wirepulse-core` without pulling in terminal dependencies:
 use std::time::Duration;
 use wirepulse_core::{Grant, IpFamily, Route, payload};
 
-fn preview_budget() -> Result<(), String> {
+fn main() -> Result<(), String> {
     let (down, up) = payload(50).map_err(|err| err.to_string())?;
     println!("Planned transfer: {down} MB down, {up} MB up");
     let _grant = Grant::for_route(50, true, false, Duration::from_secs(60), Route::Hillsboro)?
@@ -227,11 +251,14 @@ fn preview_budget() -> Result<(), String> {
 }
 ```
 
-To print the planned transfer for every route and size without sending traffic, run the bundled example:
+To print the planned transfer for every route and size or exercise `ProbeGrant`, `CatalogRefreshGrant`, `ModelFilter`, and `compute_transport_qos` offline without sending traffic, run the bundled SDK examples:
 
 ```sh
-cargo run --example budget_preview -p wirepulse-core
+cargo run --example budget_preview -p wirepulse-core --no-default-features
+cargo run --example agent_model_probe -p wirepulse-core --no-default-features
 ```
+
+See the full [Rust SDK & Developer Guide](guides/sdk.md).
 
 ---
 
@@ -239,16 +266,16 @@ cargo run --example budget_preview -p wirepulse-core
 
 | Build command | Features | Binary deps | What it verifies |
 | --- | --- | --- | --- |
-| `cargo test --no-default-features` | None (headless CLI + SDK + engine) | None | Pure-source build from `crates.io` alone with `#![forbid(unsafe_code)]` |
-| `OPENTUI_TERM_ABI_DIR=... cargo test --workspace --all-features` | `tui` (default) | Prebuilt `opentui-term-abi` v1 staticlib | Full interactive OpenTUI dashboard, render/WCAG tests, input pump, and CLI |
-| `cargo test -p wirepulse-core --no-default-features` | None | None | Standalone SDK resolution |
-| `cargo test -p wirepulse-engine --no-default-features` | None | None | Loopback HTTP measurement engine |
+| `cargo test --no-default-features --locked` | None (headless CLI + SDK + engine) | None | Pure-source build from `crates.io` alone with `#![forbid(unsafe_code)]` |
+| `OPENTUI_TERM_ABI_DIR=... cargo test --workspace --all-features --locked` | `tui` (default) | Prebuilt `opentui-term-abi` v1 staticlib | Full interactive OpenTUI dashboard, render/WCAG tests, input pump, and CLI |
+| `cargo test --doc -p wirepulse-core --locked` | None | None | Runnable rustdoc examples for `Grant`, `Route`, `IpFamily`, and `payload` |
+| `cargo test -p wirepulse-engine --no-default-features --locked` | None | None | Loopback HTTP measurement engine and TLS root isolation |
 
 ---
 
 ## Developer Links
 
-[Installation Guide](guides/install.md) · [CLI Reference](guides/cli.md) · [Endpoint Probes](guides/probes.md) · [CI & SLA Guide](guides/ci-sla.md) · [Themes Guide](guides/themes.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+[Installation Guide](guides/install.md) · [Rust SDK Guide](guides/sdk.md) · [Stdio MCP Guide](guides/mcp.md) · [Models & Agents](guides/models-and-agents.md) · [Release Notes](guides/releases.md) · [CLI Reference](guides/cli.md) · [Privacy & Storage](guides/privacy-and-storage.md) · [Endpoint Probes](guides/probes.md) · [CI & SLA Guide](guides/ci-sla.md) · [Themes Guide](guides/themes.md) · [OpenTUI C-ABI Build Guide](guides/opentui-abi.md) · [NDJSON Stream Example](examples/ndjson_stream_parse.py) · [SLA Gate Example](examples/sla_gate.sh) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ---
 
@@ -260,16 +287,17 @@ All automated tests run strictly offline using temporary SQLite databases and lo
 # Headless pure-source verification (zero binary libraries required)
 cargo fmt --all -- --check
 cargo clippy --no-default-features --all-targets -- -D warnings
-cargo test --no-default-features
+cargo test --no-default-features --locked
+cargo test --doc -p wirepulse-core --locked
 
 # Full workspace verification (with verified opentui-term-abi archive)
 OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo clippy --workspace --all-targets --all-features -- -D warnings
-OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo test --workspace --all-features
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo test --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo doc --workspace --no-deps --all-features
 cargo deny --offline check
 ```
 
-Verified on macOS `arm64`: **138 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard`, **33 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, and clean `cargo deny` across 188 locked `crates.io` crates.
+Verified locally on macOS `arm64`: **188 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard` (including runnable `wirepulse-core` doctests), **138 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, `0` leaked strings in release binary and C-ABI static library, and clean `cargo deny` across all locked `crates.io` crates.
 
 ---
 

@@ -21,7 +21,7 @@ wirepulse --doctor --offline
 
 ### macOS — Universal DMG or tarball
 
-1. Download `WirePulse-v1.0.0-macos-universal.dmg` (or `wirepulse-v1.0.0-aarch64-apple-darwin.tar.gz` / `wirepulse-v1.0.0-x86_64-apple-darwin.tar.gz`) and `SHA256SUMS.txt` from the [Releases](https://github.com/TempextAI/wirepulse/releases) page.
+1. Download `WirePulse-v1.0.0-macos-universal.dmg` (or `wirepulse-v1.0.0-aarch64-apple-darwin.tar.gz` / `wirepulse-v1.0.0-x86_64-apple-darwin.tar.gz`) and `SHA256SUMS.txt` from the [Releases](https://github.com/tempextAI/wirepulse/releases) page.
 2. Verify the SHA-256 digest:
 
 ```sh
@@ -45,8 +45,8 @@ Choose `musl` for a static binary without glibc version requirements (useful on 
 ```sh
 # Example: static x86_64 Linux binary
 ARCH="x86_64-unknown-linux-musl"   # or aarch64-unknown-linux-musl / *-gnu
-curl -fsSLO "https://github.com/TempextAI/wirepulse/releases/download/v1.0.0/wirepulse-v1.0.0-${ARCH}.tar.gz"
-curl -fsSLO "https://github.com/TempextAI/wirepulse/releases/download/v1.0.0/SHA256SUMS.txt"
+curl -fsSLO "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/wirepulse-v1.0.0-${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
 tar -xzf "wirepulse-v1.0.0-${ARCH}.tar.gz"
@@ -70,8 +70,8 @@ wirepulse --doctor --offline
 ```powershell
 $ver = "1.0.0"
 $zip = "wirepulse-v$ver-x86_64-pc-windows-gnu.zip"
-Invoke-WebRequest "https://github.com/TempextAI/wirepulse/releases/download/v$ver/$zip" -OutFile $zip
-Invoke-WebRequest "https://github.com/TempextAI/wirepulse/releases/download/v$ver/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+Invoke-WebRequest "https://github.com/tempextAI/wirepulse/releases/download/v$ver/$zip" -OutFile $zip
+Invoke-WebRequest "https://github.com/tempextAI/wirepulse/releases/download/v$ver/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
 
 # Verify SHA-256 digest before extracting
 $expected = (Select-String -Path SHA256SUMS.txt -Pattern ([regex]::Escape($zip))).Line.Split()[0].ToLower()
@@ -88,8 +88,8 @@ Windows Terminal is recommended for full 24-bit color and Unicode box drawing; u
 
 ```sh
 ARCHIVE="wirepulse-v1.0.0-x86_64-unknown-freebsd.tar.gz"
-fetch "https://github.com/TempextAI/wirepulse/releases/download/v1.0.0/${ARCHIVE}"
-fetch "https://github.com/TempextAI/wirepulse/releases/download/v1.0.0/SHA256SUMS.txt"
+fetch "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/${ARCHIVE}"
+fetch "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/SHA256SUMS.txt"
 EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f { print $1; exit }' SHA256SUMS.txt)"
 sha256 -c "$EXPECTED" "$ARCHIVE"
 tar -xzf "$ARCHIVE"

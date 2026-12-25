@@ -302,7 +302,7 @@ pub fn resolve_targets(
     Ok(resolved)
 }
 
-fn evaluate_probe_sla(report: &ProbeReport, sla: &Thresholds) -> Option<Assertions> {
+pub(crate) fn evaluate_probe_sla(report: &ProbeReport, sla: &Thresholds) -> Option<Assertions> {
     if !sla.any() {
         return None;
     }

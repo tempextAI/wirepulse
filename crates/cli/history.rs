@@ -116,7 +116,8 @@ impl History {
             }
         }
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_results_route_size ON results(server, down_mb, up_mb, id DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_results_route_size ON results(server, down_mb, up_mb, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_results_tested_at ON results(tested_at);",
         )?;
         Ok(Self(conn))
     }
@@ -225,7 +226,7 @@ fn display_text(row: &rusqlite::Row<'_>, index: Option<usize>) -> rusqlite::Resu
     let Some(index) = index else {
         return Ok(String::new());
     };
-    Ok(row
+    let cleaned: String = row
         .get::<_, Option<String>>(index)?
         .unwrap_or_default()
         .chars()
@@ -233,11 +234,15 @@ fn display_text(row: &rusqlite::Row<'_>, index: Option<usize>) -> rusqlite::Resu
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
                 )
         })
-        .take(160)
-        .collect())
+        .collect();
+    Ok(cleaned.trim().chars().take(160).collect())
 }
 
 const MAX_DIAGNOSTICS_BYTES: usize = 2048;
@@ -680,8 +685,9 @@ pub fn prune_before(path: &Path, before: &str) -> Result<usize> {
         db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let deleted = tx.execute("DELETE FROM results WHERE tested_at < ?1", [cutoff])?;
     tx.commit()?;
-    if deleted > 0 {
-        db.0.execute_batch("VACUUM")?;
+    if deleted > 0 && db.0.execute_batch("VACUUM;").is_err() {
+        // Rows are already committed and zeroed via secure_delete = ON; a busy reader
+        // during VACUUM must not report prune as failed.
     }
     Ok(deleted)
 }

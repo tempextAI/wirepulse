@@ -611,13 +611,19 @@ fn all_themes_meet_wcag_aa_contrast_on_base_panel_and_selection() {
             ("ping", p.ping),
             ("down", p.down),
             ("up", p.up),
+            ("alert", p.alert),
         ] {
             for (bg_name, bg) in [
                 ("base", p.base),
                 ("panel", p.panel),
                 ("selected", p.selected),
             ] {
-                let cr = ratio(fg, bg);
+                let effective = if bg_name == "selected" {
+                    p.selected_ink(fg)
+                } else {
+                    fg
+                };
+                let cr = ratio(effective, bg);
                 assert!(
                     cr >= 4.5,
                     "theme {name}: {fg_name}/{bg_name} contrast {cr:.2} < 4.5"
@@ -648,6 +654,20 @@ fn all_themes_meet_wcag_aa_contrast_on_base_panel_and_selection() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn narrow_40x12_renders_within_bounds_for_all_themes() {
+    let mut view = sample();
+    view.phase = Phase::Idle;
+    view.selected = 0;
+    for theme in 0..THEMES.len() {
+        view.theme = theme;
+        let frame = picture(&view, 40, 12);
+        assert_eq!(frame.lines().count(), 12, "theme {theme} height overflow");
+        assert!(frame.contains("WirePulse"), "theme {theme} missing title");
+        assert!(frame.contains("R Run"), "theme {theme} missing footer");
     }
 }
 
