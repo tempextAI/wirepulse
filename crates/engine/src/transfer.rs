@@ -59,22 +59,24 @@ pub(super) async fn read_body(
         return Err(Error::OversizedResponse);
     }
     let mut read = 0;
-    while let Some(chunk) = tokio::time::timeout(STALL_TIMEOUT, response.chunk())
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(|err| {
-            if err.is_timeout() {
-                Error::Timeout
-            } else {
-                Error::ReplyInterrupted
+    loop {
+        let next = match tokio::time::timeout(STALL_TIMEOUT, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                return Err(if err.is_timeout() {
+                    Error::Timeout
+                } else {
+                    Error::ReplyInterrupted
+                });
             }
-        })?
-    {
-        if chunk.len() > limit - read {
+            Err(_elapsed) => return Err(Error::Timeout),
+        };
+        if next.len() > limit - read {
             return Err(Error::OversizedResponse);
         }
-        read += chunk.len();
-        consume(&chunk, read);
+        read += next.len();
+        consume(&next, read);
     }
     Ok(read)
 }
@@ -477,10 +479,15 @@ mod tests {
 
     async fn read_fixed_post(stream: &mut tokio::net::TcpStream, body_bytes: usize) {
         use tokio::io::AsyncReadExt;
+        const MAX_POST_BYTES: usize = 16 * 1024;
+        const MAX_POST_READS: usize = 256;
         let mut req = Vec::with_capacity(512 + body_bytes);
         let mut buf = [0u8; 2048];
         let mut target = None;
-        while req.len() < 16 * 1024 {
+        for _ in 0..MAX_POST_READS {
+            if req.len() >= MAX_POST_BYTES {
+                break;
+            }
             let Ok(n) = stream.read(&mut buf).await else {
                 break;
             };
@@ -566,10 +573,9 @@ mod tests {
             let err = over_transfers
                 .upload(client.post(&over_url), UPLOAD_BYTES, &tx)
                 .await;
-            assert!(
-                matches!(err, Err(Error::OversizedResponse)),
-                "expected OversizedResponse for chunked={chunked}, got {err:?}"
-            );
+            let oversized = matches!(err, Err(Error::OversizedResponse));
+            let msg = format!("expected OversizedResponse for chunked={chunked}, got {err:?}");
+            assert!(oversized, "{msg}");
             let _: Result<(), tokio::task::JoinError> = over_server.await;
         }
         Ok(())

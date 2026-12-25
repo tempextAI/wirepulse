@@ -274,11 +274,22 @@ impl Canvas<'_> {
             let selected = report.lines.len() > count && start + i == report.offset;
             let label_ink = if selected { c.selected_ink(ink) } else { ink };
             if selected {
-                self.fill(line.area(stride), c.selected);
+                if !self.mono {
+                    self.fill(line.area(stride), c.selected);
+                }
             } else if label == "History" {
                 self.fill(line.area(stride), c.panel.lerp(c.accent, 0.03));
             }
-            self.left(line.first(11), label, strong(label_ink));
+            if selected && self.mono {
+                self.left(
+                    line.first(1),
+                    if self.ascii { ">" } else { "›" },
+                    strong(label_ink),
+                );
+                self.left(line.skip(1).first(10), label, strong(label_ink));
+            } else {
+                self.left(line.first(11), label, strong(label_ink));
+            }
             let value = if stride == 2 {
                 line.below(1)
             } else {

@@ -9,7 +9,7 @@ Describe the observable behavior change, why it is needed, and the smallest test
 ## AI Assistance Disclosure
 
 - [ ] No AI/LLM tools were used, OR
-- [ ] AI/LLM tools assisted with this PR, and I personally read, understand, and locally verified every changed line.
+- [ ] AI/LLM tools contributed to this PR, and I personally read, understand, and locally verified every changed line.
 
 ## Verification
 

@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="title desc">
+  <title id="title">WirePulse Agent Model Verification, Endpoint QoS, and MCP Architecture</title>
+  <desc id="desc">Vector diagram showing AI agents and Rust SDK callers interacting with offline local model caches, opt-in edge transport probes, on-demand models.dev refreshes, and the WirePulse stdio MCP server.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1322"/>
+      <stop offset="100%" stop-color="#111C33"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#A78BFA"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="440" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="438" rx="17" fill="none" stroke="#243B5E" stroke-width="1.5"/>
+
+  <text x="36" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+        font-size="20" font-weight="700" fill="#F1F5F9">WirePulse Agent Workflow: Model Verification, Endpoint QoS, and Stdio MCP</text>
+  <text x="36" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="12.5" fill="#94A3B8">Offline-first by default · Fail-closed network flags · Single-use SDK grants · Zero API keys sent</text>
+
+  <!-- Column 1 -->
+  <g transform="translate(36, 94)">
+    <rect width="268" height="304" rx="14" fill="#0F1C33" stroke="#2A4A73" stroke-width="1.5"/>
+    <text x="20" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#38BDF8">1 · AGENTS &amp; CALLERS</text>
+
+    <rect x="18" y="48" width="232" height="66" rx="10" fill="#132544" stroke="#31588A"/>
+    <text x="32" y="72" font-family="-apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">MCP Clients</text>
+    <text x="32" y="94" font-family="ui-monospace, monospace" font-size="11" fill="#A6C1DF">Claude Code · Codex · OpenCode</text>
+
+    <rect x="18" y="130" width="232" height="66" rx="10" fill="#132544" stroke="#31588A"/>
+    <text x="32" y="154" font-family="-apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">CLI &amp; CI Pipelines</text>
+    <text x="32" y="176" font-family="ui-monospace, monospace" font-size="11" fill="#A6C1DF">models · probe · doctor · SLA</text>
+
+    <rect x="18" y="212" width="232" height="72" rx="10" fill="#132544" stroke="#31588A"/>
+    <text x="32" y="236" font-family="-apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Rust SDK</text>
+    <text x="32" y="256" font-family="ui-monospace, monospace" font-size="11" fill="#A6C1DF">wirepulse-core (Apache-2.0)</text>
+    <text x="32" y="272" font-family="ui-monospace, monospace" font-size="10.5" fill="#7EA1C9">Grant · ProbeGrant · RefreshGrant</text>
+  </g>
+
+  <line x1="304" y1="175" x2="364" y2="175" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <line x1="304" y1="255" x2="364" y2="255" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <line x1="304" y1="335" x2="364" y2="335" stroke="#A78BFA" stroke-width="2.2" marker-end="url(#arrowPurple)"/>
+
+  <!-- Column 2 -->
+  <g transform="translate(370, 94)">
+    <rect width="388" height="304" rx="14" fill="#101B2E" stroke="#374C78" stroke-width="1.5"/>
+    <text x="20" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#A78BFA">2 · POLICY &amp; GRANT BOUNDARY</text>
+
+    <rect x="18" y="48" width="352" height="74" rx="10" fill="#181F3D" stroke="#4F4B8A"/>
+    <text x="32" y="72" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#E2DAFF">wirepulse mcp (JSON-RPC 2.0)</text>
+    <text x="32" y="92" font-family="ui-monospace, monospace" font-size="11" fill="#BAC2E6">64 KiB line cap · 7 tools · read-only default</text>
+    <text x="32" y="109" font-family="ui-monospace, monospace" font-size="10.5" fill="#9FA8D6">opt-in: --allow-probes · --allow-refresh</text>
+
+    <rect x="18" y="136" width="352" height="74" rx="10" fill="#122738" stroke="#2D6278"/>
+    <text x="32" y="160" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#A9F5E3">wirepulse models list|refresh|verify</text>
+    <text x="32" y="180" font-family="ui-monospace, monospace" font-size="11" fill="#B6D8E4">Filter: provider, ctx, cost, reasoning, tools</text>
+    <text x="32" y="197" font-family="ui-monospace, monospace" font-size="10.5" fill="#89B9CA">--dry-run previews · --offline exits 3 on net</text>
+
+    <rect x="18" y="224" width="352" height="62" rx="10" fill="#152236" stroke="#2F496B"/>
+    <text x="32" y="247" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#F1F5F9">Single-Resolve SSRF + TLS Isolation</text>
+    <text x="32" y="268" font-family="ui-monospace, monospace" font-size="11" fill="#9FB6CF">PinnedResolver · OS CA roots · #![forbid(unsafe)]</text>
+  </g>
+
+  <line x1="758" y1="168" x2="824" y2="168" stroke="#34D399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <line x1="758" y1="262" x2="824" y2="262" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <line x1="758" y1="346" x2="824" y2="346" stroke="#A78BFA" stroke-width="2.2" marker-end="url(#arrowPurple)"/>
+
+  <!-- Column 3 -->
+  <g transform="translate(830, 94)">
+    <rect width="334" height="304" rx="14" fill="#0F1C33" stroke="#24595B" stroke-width="1.5"/>
+    <text x="20" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#34D399">3 · LOCAL DATA &amp; OPT-IN TARGETS</text>
+
+    <rect x="18" y="48" width="298" height="74" rx="10" fill="#112A32" stroke="#2A6E6B"/>
+    <text x="32" y="72" font-family="-apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#6EE7B7">Offline Local Stores (0 packets)</text>
+    <text x="32" y="92" font-family="ui-monospace, monospace" font-size="11" fill="#BBEAE0">~/.wirepulse/models-cache.json (0600)</text>
+    <text x="32" y="109" font-family="ui-monospace, monospace" font-size="11" fill="#BBEAE0">SQLite history · OpenCode · models.json</text>
+
+    <rect x="18" y="136" width="298" height="74" rx="10" fill="#132542" stroke="#2C5682"/>
+    <text x="32" y="160" font-family="-apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#7DD3FC">AI Provider Edges (Opt-In HEAD)</text>
+    <text x="32" y="180" font-family="ui-monospace, monospace" font-size="11" fill="#BED9F2">DNS · TCP · TLS · HDR · p95 · p99</text>
+    <text x="32" y="197" font-family="ui-monospace, monospace" font-size="11" fill="#BED9F2">Loss · Hops · QoS 0-100 · No keys</text>
+
+    <rect x="18" y="224" width="298" height="62" rx="10" fill="#1B1D39" stroke="#474480"/>
+    <text x="32" y="247" font-family="-apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#C4B5FD">On-Demand models.dev Refresh</text>
+    <text x="32" y="268" font-family="ui-monospace, monospace" font-size="11" fill="#D5CCF7">16 MiB cap · 15s · Anonymous GET</text>
+  </g>
+</svg>

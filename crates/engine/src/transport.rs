@@ -14,12 +14,178 @@ use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Maximum number of explicit and environment CA bundle files accepted per invocation.
 pub const MAX_CA_CERT_FILES: usize = 8;
 /// Maximum size in bytes of any single PEM CA bundle read from disk (4 MiB).
 pub const MAX_CA_CERT_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long loaded system certificates are reused.
+const SYSTEM_ROOTS_REUSE: Duration = Duration::from_secs(60);
+
+type Roots = Arc<Vec<CertificateDer<'static>>>;
+
+/// Load root certificates directly from the platform trust store without
+/// reading ambient `SSL_CERT_FILE` or `SSL_CERT_DIR` environment variables.
+/// Ambient CA files are accepted only when the caller explicitly opts in via
+/// `TransportConfig::use_env_ca`.
+#[cfg(target_os = "macos")]
+fn load_os_native_certs() -> Vec<CertificateDer<'static>> {
+    use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+    use std::collections::HashMap;
+
+    let mut by_der = HashMap::new();
+    for domain in [Domain::User, Domain::Admin, Domain::System] {
+        let trust = TrustSettings::new(domain);
+        let Ok(iter) = trust.iter() else {
+            continue;
+        };
+        for cert in iter {
+            let der = cert.to_der();
+            let Ok(setting) = trust.tls_trust_settings_for_certificate(&cert) else {
+                continue;
+            };
+            let trusted = setting.unwrap_or(TrustSettingsForCertificate::TrustRoot);
+            by_der.entry(der).or_insert(trusted);
+        }
+    }
+    by_der
+        .into_iter()
+        .filter_map(|(der, trusted)| {
+            matches!(
+                trusted,
+                TrustSettingsForCertificate::TrustRoot | TrustSettingsForCertificate::TrustAsRoot
+            )
+            .then(|| CertificateDer::from(der))
+        })
+        .collect()
+}
+
+/// Static platform CA bundle files consulted on non-macOS Unix systems without
+/// inspecting ambient `SSL_CERT_FILE` or `SSL_CERT_DIR`.
+#[cfg(all(unix, not(target_os = "macos")))]
+const UNIX_SYSTEM_CERT_FILES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/ssl/cert.pem",
+    "/usr/local/etc/ssl/cert.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
+    "/etc/openssl/certs/ca-certificates.crt",
+    "/etc/certs/ca-certificates.crt",
+    "/etc/ssl/cacert.pem",
+];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn load_os_native_certs() -> Vec<CertificateDer<'static>> {
+    let mut certs = Vec::new();
+    if let Some(file) = UNIX_SYSTEM_CERT_FILES
+        .iter()
+        .map(Path::new)
+        .find(|path| path.is_file())
+    {
+        certs.extend(rustls_native_certs::load_certs_from_paths(Some(file), None).certs);
+    }
+    for dir in openssl_probe::candidate_cert_dirs() {
+        certs.extend(rustls_native_certs::load_certs_from_paths(None, Some(dir)).certs);
+    }
+    certs.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    certs.dedup();
+    certs
+}
+
+#[cfg(windows)]
+fn load_os_native_certs() -> Vec<CertificateDer<'static>> {
+    use schannel::cert_context::ValidUses;
+    use schannel::cert_store::CertStore;
+
+    const PKIX_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+    let Ok(store) = CertStore::open_current_user("ROOT") else {
+        return Vec::new();
+    };
+    let mut certs = Vec::new();
+    for cert in store.certs() {
+        let Ok(uses) = cert.valid_uses() else {
+            continue;
+        };
+        let usable = match uses {
+            ValidUses::All => true,
+            ValidUses::Oids(oids) => oids.iter().any(|oid| oid == PKIX_SERVER_AUTH),
+        };
+        if usable && cert.is_time_valid().unwrap_or(false) {
+            certs.push(CertificateDer::from(cert.to_der().to_vec()));
+        }
+    }
+    certs
+}
+
+#[cfg(not(any(target_os = "macos", unix, windows)))]
+fn load_os_native_certs() -> Vec<CertificateDer<'static>> {
+    Vec::new()
+}
+
+/// System root certificates that `rustls` accepts. Loading them takes about 100 ms
+/// on macOS, and one check can build a client per provider. They are kept only
+/// for a short time, so a change to the system store applies without a restart.
+static SYSTEM_ROOTS: Mutex<Option<(Instant, Roots)>> = Mutex::new(None);
+
+fn system_roots() -> Roots {
+    load_system_roots_with(&SYSTEM_ROOTS, Instant::now(), || {
+        // System stores can hold old certificates that `rustls` cannot read.
+        let mut readable = rustls::RootCertStore::empty();
+        load_os_native_certs()
+            .into_iter()
+            .filter(|cert| readable.add(cert.clone()).is_ok())
+            .collect()
+    })
+}
+
+/// Drop expired cached OS root certificates so idle sessions do not retain
+/// stale trust-store snapshots.
+pub fn trim_idle_caches() {
+    trim_idle_roots_with(&SYSTEM_ROOTS, Instant::now());
+}
+
+fn trim_idle_roots_with(cache: &Mutex<Option<(Instant, Roots)>>, now: Instant) {
+    let mut kept = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, _)) = kept.as_ref()
+        && now.duration_since(*at) >= SYSTEM_ROOTS_REUSE
+    {
+        *kept = None;
+    }
+}
+
+/// Return the kept certificates while they are recent, else drop the mutex guard
+/// before loading them so concurrent threads never block on OS trust-store IPC.
+/// An empty result is not kept, so the next client tries once more.
+fn load_system_roots_with(
+    cache: &Mutex<Option<(Instant, Roots)>>,
+    now: Instant,
+    load: impl FnOnce() -> Vec<CertificateDer<'static>>,
+) -> Roots {
+    {
+        let kept = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, roots)) = kept.as_ref()
+            && now.duration_since(*at) < SYSTEM_ROOTS_REUSE
+        {
+            return Arc::clone(roots);
+        }
+    }
+    let loaded = load();
+    let mut kept = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, roots)) = kept.as_ref()
+        && now.duration_since(*at) < SYSTEM_ROOTS_REUSE
+    {
+        return Arc::clone(roots);
+    }
+    let roots = Arc::new(loaded);
+    *kept = (!roots.is_empty()).then(|| (now, Arc::clone(&roots)));
+    roots
+}
 
 /// Explicit proxy routing mode. Strict `.no_proxy()` is always the default.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -129,24 +295,19 @@ impl TransportConfig {
             )));
         }
 
-        let mut pem_bundles = Vec::with_capacity(all_paths.len());
-        let mut der_certs = Vec::new();
+        let mut der_certs = Vec::with_capacity(all_paths.len());
         for path in &all_paths {
-            let (raw, parsed) = load_pem_bundle(path)?;
-            pem_bundles.push(raw);
+            let parsed = load_pem_bundle(path)?;
             der_certs.extend(parsed);
         }
 
-        Ok(ValidatedTransport {
-            proxy,
-            pem_bundles,
-            der_certs,
-        })
+        Ok(ValidatedTransport { proxy, der_certs })
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 enum ValidatedProxy {
+    #[default]
     None,
     Explicit(String),
     Environment(BTreeMap<String, String>),
@@ -173,21 +334,10 @@ impl fmt::Debug for ValidatedProxy {
 }
 
 /// Validated, immutable transport state ready to configure `reqwest` and `rustls`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ValidatedTransport {
     proxy: ValidatedProxy,
-    pem_bundles: Vec<Vec<u8>>,
     der_certs: Vec<CertificateDer<'static>>,
-}
-
-impl Default for ValidatedTransport {
-    fn default() -> Self {
-        Self {
-            proxy: ValidatedProxy::None,
-            pem_bundles: Vec::new(),
-            der_certs: Vec::new(),
-        }
-    }
 }
 
 impl ValidatedTransport {
@@ -223,49 +373,82 @@ impl ValidatedTransport {
     /// and all validated additive PEM CA bundles to a `reqwest::ClientBuilder`.
     pub(crate) fn apply_to_reqwest_with_proxy(
         &self,
+        builder: reqwest::ClientBuilder,
+        effective_proxy: Option<&str>,
+    ) -> Result<reqwest::ClientBuilder, Error> {
+        self.apply_with_roots(builder, effective_proxy, &system_roots())
+    }
+
+    pub(crate) fn apply_with_roots(
+        &self,
         mut builder: reqwest::ClientBuilder,
         effective_proxy: Option<&str>,
+        system: &[CertificateDer<'static>],
     ) -> Result<reqwest::ClientBuilder, Error> {
         // Always disable ambient proxy discovery so direct targets can never
         // silently bypass SSRF checks or proxy accounting.
         builder = builder.no_proxy();
         if let Some(url) = effective_proxy {
-            let proxy = reqwest::Proxy::all(url)
-                .map_err(|_| Error::InvalidProxy("Proxy URL is not supported".into()))?;
+            let Ok(proxy) = reqwest::Proxy::all(url) else {
+                // Omit proxy URL details to avoid leaking proxy credentials.
+                return Err(Error::InvalidProxy("Proxy URL is not supported".into()));
+            };
             builder = builder.proxy(proxy);
         }
-        for pem in &self.pem_bundles {
-            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|_| {
-                Error::InvalidCaCert("Failed to register PEM CA bundle with HTTP client".into())
-            })?;
-            if certs.is_empty() {
-                return Err(Error::InvalidCaCert(
-                    "PEM CA bundle contains no valid certificates".into(),
-                ));
-            }
-            for cert in certs {
+        // Always disable reqwest's built-in native-roots loader so ambient
+        // SSL_CERT_FILE/SSL_CERT_DIR can never bypass opt-in `--use-env-ca`,
+        // even when the platform trust store is empty.
+        builder = builder.tls_built_in_root_certs(false);
+        for cert in system {
+            let Ok(cert) = reqwest::Certificate::from_der(cert) else {
+                return Err(Error::Tls);
+            };
+            builder = builder.add_root_certificate(cert);
+        }
+        if !self.der_certs.is_empty() {
+            let mut verifier = rustls::RootCertStore::empty();
+            for der in &self.der_certs {
+                if verifier.add(der.clone()).is_err() {
+                    // Omit filesystem path to preserve `--privacy`.
+                    return Err(Error::InvalidCaCert(
+                        "Rejected invalid X.509 certificate in CA bundle".into(),
+                    ));
+                }
+                let Ok(cert) = reqwest::Certificate::from_der(der) else {
+                    return Err(Error::InvalidCaCert(
+                        "Failed to register DER CA certificate with HTTP client".into(),
+                    ));
+                };
                 builder = builder.add_root_certificate(cert);
             }
         }
         Ok(builder)
     }
 
-    /// Build a `rustls::ClientConfig` combining system root certificates with
-    /// any validated additive PEM certificates.
+    /// Build a `rustls::ClientConfig` combining OS trust-store root certificates
+    /// with any validated additive PEM certificates.
     ///
-    /// Note: `rustls-native-certs` follows OpenSSL convention when `SSL_CERT_FILE`
-    /// or `SSL_CERT_DIR` is present in the environment; `--ca-cert` and
-    /// `CURL_CA_BUNDLE` are always added on top of the loaded store.
+    /// Ambient `SSL_CERT_FILE` and `SSL_CERT_DIR` variables are never consulted
+    /// during OS root loading; `--ca-cert` and opt-in `--use-env-ca` bundles are
+    /// added strictly on top of the OS store.
     pub(crate) fn build_rustls_config(&self) -> Result<Arc<rustls::ClientConfig>, Error> {
+        self.rustls_config_with_roots(&system_roots())
+    }
+
+    pub(crate) fn rustls_config_with_roots(
+        &self,
+        system: &[CertificateDer<'static>],
+    ) -> Result<Arc<rustls::ClientConfig>, Error> {
         let mut roots = rustls::RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            drop(roots.add(cert));
+        for cert in system {
+            drop(roots.add(cert.clone()));
         }
         for cert in &self.der_certs {
-            roots.add(cert.clone()).map_err(|_| {
-                Error::InvalidCaCert("Rejected invalid X.509 certificate in CA bundle".into())
-            })?;
+            if roots.add(cert.clone()).is_err() {
+                return Err(Error::InvalidCaCert(
+                    "Rejected invalid X.509 certificate in CA bundle".into(),
+                ));
+            }
         }
         if roots.is_empty() {
             return Err(Error::InvalidCaCert(
@@ -273,11 +456,17 @@ impl ValidatedTransport {
             ));
         }
         // Reuse the ring backend already locked by reqwest without adding aws-lc-rs.
-        #[allow(deprecated)]
+        #[allow(
+            deprecated,
+            reason = "P10R-10-EXC: ring provider pinned via reqwest without adding aws-lc-rs"
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        let Ok(cfg_builder) = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|_| Error::Tls)?
+        else {
+            return Err(Error::Tls);
+        };
+        let mut cfg = cfg_builder
             .with_root_certificates(roots)
             .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -443,8 +632,10 @@ pub fn validate_proxy_url(raw: &str) -> Result<String, Error> {
             "Proxy URL cannot contain whitespace or control characters".into(),
         ));
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| Error::InvalidProxy("Invalid proxy URL syntax".into()))?;
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        // Omit raw URL so embedded credentials cannot enter error text.
+        return Err(Error::InvalidProxy("Invalid proxy URL syntax".into()));
+    };
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(Error::InvalidProxy(
             "Only http:// and https:// proxy URLs are supported".into(),
@@ -475,11 +666,11 @@ pub fn redacted_proxy_url(raw: &str) -> Option<String> {
 }
 
 /// Read and parse a PEM CA certificate bundle with a hard 4 MiB file cap.
+/// Uses non-blocking open + `is_file()` verification so FIFOs/devices cannot
+/// hang while legitimate symlinked distro CA bundles remain readable.
 /// Error messages intentionally omit filesystem paths to preserve `--privacy`.
-pub(crate) fn load_pem_bundle(
-    path: &Path,
-) -> Result<(Vec<u8>, Vec<CertificateDer<'static>>), Error> {
-    let file = File::open(path).map_err(|err| {
+pub(crate) fn load_pem_bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
+    let meta = std::fs::metadata(path).map_err(|err| {
         let kind = match err.kind() {
             std::io::ErrorKind::NotFound => "file does not exist",
             std::io::ErrorKind::PermissionDenied => "permission denied",
@@ -487,11 +678,22 @@ pub(crate) fn load_pem_bundle(
         };
         Error::InvalidCaCert(format!("Cannot open CA bundle: {kind}"))
     })?;
+    if !meta.file_type().is_file() {
+        return Err(Error::InvalidCaCert(
+            "CA bundle must be a regular file".into(),
+        ));
+    }
+    let file = open_regular_file(path)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Error::InvalidCaCert(
+            "CA bundle must be a regular file".into(),
+        ));
+    }
     let mut raw = Vec::new();
     let cap = u64::try_from(MAX_CA_CERT_BYTES + 1).unwrap_or(u64::MAX);
     file.take(cap)
         .read_to_end(&mut raw)
-        .map_err(|_| Error::InvalidCaCert("Cannot read CA bundle".into()))?;
+        .map_err(|err| Error::InvalidCaCert(format!("Cannot read CA bundle ({:?})", err.kind())))?;
     if raw.len() > MAX_CA_CERT_BYTES {
         return Err(Error::InvalidCaCert(
             "CA bundle exceeds the 4 MiB limit".into(),
@@ -503,21 +705,63 @@ pub(crate) fn load_pem_bundle(
             "CA bundle contains no valid PEM certificates".into(),
         ));
     }
-    Ok((raw, certs))
+    Ok(certs)
+}
+
+fn open_regular_file(path: &Path) -> Result<File, Error> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const NONBLOCK: i32 = 0x0004; // O_NONBLOCK
+        #[cfg(target_os = "linux")]
+        const NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        ))]
+        opts.custom_flags(NONBLOCK);
+    }
+    opts.open(path).map_err(|err| {
+        let kind = match err.kind() {
+            std::io::ErrorKind::NotFound => "file does not exist",
+            std::io::ErrorKind::PermissionDenied => "permission denied",
+            _ => "cannot open file",
+        };
+        Error::InvalidCaCert(format!("Cannot open CA bundle: {kind}"))
+    })
 }
 
 /// Parse PEM certificate blocks and validate each DER payload against a
 /// `rustls::RootCertStore` so malformed X.509 certificates always fail closed.
 pub(crate) fn parse_pem_certificates(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, Error> {
-    let mut certs = Vec::new();
+    let mut certs = Vec::with_capacity(4);
     let mut verifier = rustls::RootCertStore::empty();
     for item in CertificateDer::pem_slice_iter(raw) {
-        let cert = item.map_err(|_| {
-            Error::InvalidCaCert("CA bundle contains malformed PEM certificate data".into())
-        })?;
-        verifier.add(cert.clone()).map_err(|_| {
-            Error::InvalidCaCert("CA bundle contains invalid X.509 certificate data".into())
-        })?;
+        let Ok(cert) = item else {
+            return Err(Error::InvalidCaCert(
+                "CA bundle contains malformed PEM certificate data".into(),
+            ));
+        };
+        if verifier.add(cert.clone()).is_err() {
+            return Err(Error::InvalidCaCert(
+                "CA bundle contains invalid X.509 certificate data".into(),
+            ));
+        }
         certs.push(cert);
     }
     Ok(certs)
@@ -653,7 +897,22 @@ mod tests {
             b"-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n",
         )?;
 
-        // Direct witnesses for load_pem_bundle and parse_pem_certificates.
+        // Direct witnesses for open_regular_file, load_pem_bundle, and parse_pem_certificates.
+        assert!(matches!(
+            open_regular_file(&missing),
+            Err(Error::InvalidCaCert(_))
+        ));
+        assert!(matches!(
+            load_pem_bundle(dir.path()),
+            Err(Error::InvalidCaCert(_))
+        ));
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                load_pem_bundle(Path::new("/dev/null")),
+                Err(Error::InvalidCaCert(_))
+            ));
+        }
         let missing_err = load_pem_bundle(&missing);
         assert!(matches!(missing_err, Err(Error::InvalidCaCert(_))));
         if let Err(err) = missing_err {
@@ -707,24 +966,78 @@ mod tests {
         ));
 
         // Direct negative witnesses for apply_to_reqwest_with_proxy and build_rustls_config.
-        let bad_pem_transport = ValidatedTransport {
-            proxy: ValidatedProxy::None,
-            pem_bundles: vec![b"not a pem".to_vec()],
-            der_certs: Vec::new(),
-        };
-        assert!(matches!(
-            bad_pem_transport.apply_to_reqwest_with_proxy(reqwest::Client::builder(), None),
-            Err(Error::InvalidCaCert(_))
-        ));
         let bad_der_transport = ValidatedTransport {
             proxy: ValidatedProxy::None,
-            pem_bundles: Vec::new(),
             der_certs: vec![CertificateDer::from(vec![1, 2, 3, 4])],
         };
+        assert!(matches!(
+            bad_der_transport.apply_to_reqwest_with_proxy(reqwest::Client::builder(), None),
+            Err(Error::InvalidCaCert(_))
+        ));
         assert!(matches!(
             bad_der_transport.build_rustls_config(),
             Err(Error::InvalidCaCert(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn system_certificates_reload_without_holding_lock_and_trim_when_expired() {
+        let cert = |byte| vec![CertificateDer::from(vec![byte])];
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let cache: Mutex<Option<(Instant, Roots)>> = Mutex::new(None);
+        let mut loads = 0;
+        let mut ask = |now, found: Vec<CertificateDer<'static>>| {
+            let roots = load_system_roots_with(&cache, now, || {
+                // Verify the mutex is NOT held while loading OS certificates.
+                assert!(cache.try_lock().is_ok());
+                loads += 1;
+                found
+            });
+            (roots.first().map(|cert| cert.to_vec()), loads)
+        };
+        // Nothing found: the next client asks the system again.
+        assert_eq!(ask(at(0), Vec::new()), (None, 1));
+        assert_eq!(ask(at(1), cert(1)), (Some(vec![1]), 2));
+        // Kept for 60 seconds, then a changed system store is picked up.
+        assert_eq!(ask(at(60), cert(2)), (Some(vec![1]), 2));
+        assert_eq!(ask(at(61), cert(2)), (Some(vec![2]), 3));
+        // Idle trim keeps fresh entries and drops expired ones.
+        trim_idle_roots_with(&cache, at(100));
+        assert!(
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
+        trim_idle_roots_with(&cache, at(121));
+        assert!(
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ambient_ssl_cert_file_is_ignored_unless_use_env_ca_is_opted_in() -> Result<(), Error> {
+        let env_bad = vec![(
+            "SSL_CERT_FILE".into(),
+            "/nonexistent/ambient-poison-ca.pem".into(),
+        )];
+        let default_cfg = TransportConfig::default();
+        let validated = default_cfg.validate_with_env(&env_bad)?;
+        assert!(validated.der_certs.is_empty());
+        // Direct OS root loader never consults ambient SSL_CERT_FILE.
+        assert!(!load_os_native_certs().is_empty());
+
+        let opt_in = TransportConfig {
+            use_env_ca: true,
+            ..TransportConfig::default()
+        };
+        let err = opt_in.validate_with_env(&env_bad);
+        assert!(matches!(err, Err(Error::InvalidCaCert(_))));
         Ok(())
     }
 }

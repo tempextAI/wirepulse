@@ -44,7 +44,8 @@ fn write_record(value: &Value) -> Result<()> {
 }
 
 pub(crate) fn csv_field(text: &str) -> std::borrow::Cow<'_, str> {
-    let formula = text.starts_with(['=', '+', '-', '@', '\t']);
+    let formula = text.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || text.trim_start().starts_with(['=', '+', '-', '@']);
     if formula || text.contains([',', '"', '\n', '\r']) {
         let escaped = text.replace('"', "\"\"");
         let prefix = if formula { "'" } else { "" };

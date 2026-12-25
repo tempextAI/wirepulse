@@ -223,7 +223,7 @@ pub fn inspect_agent_env_from(
         }
     }
 
-    let mut ca_bundle_checks = Vec::new();
+    let mut ca_bundle_checks = Vec::with_capacity(CA_ENV_VARS.len() + extra_ca_certs.len());
     for var in CA_ENV_VARS {
         if let Some(raw_path) = map.get(var) {
             let check = check_ca_bundle(var, Path::new(raw_path), privacy);
@@ -249,9 +249,9 @@ pub fn inspect_agent_env_from(
 
 fn check_ca_bundle(source: &str, path: &Path, privacy: bool) -> CaBundleCheck {
     let display_path = (!privacy).then(|| path.display().to_string());
-    let file = match File::open(path) {
+    let file = match open_regular_ca_file(path) {
         Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(CaOpenErr::Missing) => {
             return CaBundleCheck {
                 source: source.to_owned(),
                 path: display_path,
@@ -259,7 +259,7 @@ fn check_ca_bundle(source: &str, path: &Path, privacy: bool) -> CaBundleCheck {
                 cert_count: 0,
             };
         }
-        Err(_) => {
+        Err(CaOpenErr::Unreadable) => {
             return CaBundleCheck {
                 source: source.to_owned(),
                 path: display_path,
@@ -300,6 +300,66 @@ fn check_ca_bundle(source: &str, path: &Path, privacy: bool) -> CaBundleCheck {
             cert_count: 0,
         },
     }
+}
+
+enum CaOpenErr {
+    Missing,
+    Unreadable,
+}
+
+fn open_regular_ca_file(path: &Path) -> Result<File, CaOpenErr> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaOpenErr::Missing
+        } else {
+            CaOpenErr::Unreadable
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(CaOpenErr::Unreadable);
+    }
+    let file = open_ca_regular_nonblock(path)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(CaOpenErr::Unreadable);
+    }
+    Ok(file)
+}
+
+fn open_ca_regular_nonblock(path: &Path) -> Result<File, CaOpenErr> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const NONBLOCK: i32 = 0x0004; // O_NONBLOCK
+        #[cfg(target_os = "linux")]
+        const NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        ))]
+        opts.custom_flags(NONBLOCK);
+    }
+    opts.open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaOpenErr::Missing
+        } else {
+            CaOpenErr::Unreadable
+        }
+    })
 }
 
 fn push_ca_issue(check: &CaBundleCheck, issues: &mut Vec<EnvIssue>) {
@@ -526,6 +586,27 @@ mod tests {
         let missing = dir.path().join("missing.pem");
         let empty = dir.path().join("empty.pem");
         std::fs::write(&empty, b"not pem")?;
+
+        // Direct negative-path witnesses for non-blocking regular-file CA openers.
+        assert!(matches!(
+            open_regular_ca_file(&missing),
+            Err(CaOpenErr::Missing)
+        ));
+        assert!(matches!(
+            open_ca_regular_nonblock(&missing),
+            Err(CaOpenErr::Missing)
+        ));
+        assert!(matches!(
+            open_regular_ca_file(dir.path()),
+            Err(CaOpenErr::Unreadable)
+        ));
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                open_regular_ca_file(Path::new("/dev/null")),
+                Err(CaOpenErr::Unreadable)
+            ));
+        }
 
         let env = vec![
             (

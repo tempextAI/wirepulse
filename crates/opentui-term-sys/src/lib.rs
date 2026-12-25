@@ -44,6 +44,8 @@ const OT_KEYCODE_ENTER: u32 = 10;
 const OT_KEYCODE_ESC: u32 = 11;
 const OT_KEYCODE_DELETE: u32 = 12;
 const OT_KEYCODE_CTRL_C: u32 = 13;
+const OT_KEYCODE_TAB: u32 = 14;
+const OT_KEYCODE_BACKSPACE: u32 = 15;
 
 #[repr(C)]
 struct OtRenderer {
@@ -201,6 +203,8 @@ pub enum KeyCode {
     Esc,
     Delete,
     CtrlC,
+    Tab,
+    Backspace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +247,7 @@ unsafe extern "C" {
     fn ot_renderer_resize(handle: *mut OtRenderer, width: u32, height: u32) -> i32;
     fn ot_renderer_set_color_support(handle: *mut OtRenderer, color_support: u8) -> i32;
     fn ot_renderer_present(handle: *mut OtRenderer) -> i32;
+    fn ot_renderer_poll_output(handle: *mut OtRenderer) -> i32;
     fn ot_renderer_fill_rect(
         handle: *mut OtRenderer,
         x: u32,
@@ -436,6 +441,12 @@ impl TerminalRenderer {
         // SAFETY: `self.handle` is owned and live until Drop.
         let rc = unsafe { ot_renderer_present(self.handle) };
         check_status(rc, "renderer_present")
+    }
+
+    pub fn poll_output(&mut self) -> io::Result<()> {
+        // SAFETY: `self.handle` is owned and live until Drop.
+        let rc = unsafe { ot_renderer_poll_output(self.handle) };
+        check_status(rc, "renderer_poll_output")
     }
 }
 
@@ -685,6 +696,8 @@ fn map_event(raw: OtKeyEvent) -> Option<KeyEvent> {
         OT_KEYCODE_ESC => KeyCode::Esc,
         OT_KEYCODE_DELETE => KeyCode::Delete,
         OT_KEYCODE_CTRL_C => KeyCode::CtrlC,
+        OT_KEYCODE_TAB => KeyCode::Tab,
+        OT_KEYCODE_BACKSPACE => KeyCode::Backspace,
         _ => return None,
     };
     Some(KeyEvent {

@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="WirePulse — Terminal speed tests with explicit payload budgets and local history">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 324" width="1200" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">WirePulse — Speed Tests, AI Endpoint Quality, Model Verification, and Stdio MCP</title>
+  <desc id="desc">WirePulse banner featuring terminal speed measurements, AI endpoint transport quality scores, on-demand model catalogue verification, and stdio MCP tools.</desc>
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0A1120"/>
@@ -11,7 +13,7 @@
       <stop offset="100%" stop-color="#A78BFA"/>
     </linearGradient>
     <linearGradient id="pulseFill" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
       <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.0"/>
     </linearGradient>
     <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
@@ -24,14 +26,13 @@
     </pattern>
   </defs>
 
-  <!-- Base container -->
-  <rect x="0" y="0" width="1200" height="300" rx="18" fill="url(#bg)"/>
-  <rect x="0" y="0" width="1200" height="300" rx="18" fill="url(#grid)"/>
-  <rect x="1" y="1" width="1198" height="298" rx="17" fill="none" stroke="#253E63" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1200" height="324" rx="18" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="324" rx="18" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="322" rx="17" fill="none" stroke="#253E63" stroke-width="1.5"/>
   <rect x="44" y="0" width="1112" height="3" fill="url(#accentBar)" opacity="0.9"/>
 
   <!-- Left brand icon mark -->
-  <g transform="translate(56, 74)">
+  <g transform="translate(52, 84)">
     <rect x="0" y="0" width="120" height="120" rx="24" fill="#101D34" stroke="#2B4973" stroke-width="2"/>
     <path d="M 16 68 L 36 68 L 46 34 L 58 90 L 72 44 L 83 68 L 104 68"
           fill="none" stroke="url(#pulse)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
@@ -39,58 +40,67 @@
     <circle cx="16" cy="68" r="4.5" fill="#38BDF8"/>
   </g>
 
-  <!-- Title and subtitle -->
-  <g transform="translate(206, 94)">
+  <!-- Title, positioning subtitle, and capability pills -->
+  <g transform="translate(198, 72)">
     <text x="0" y="0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
-          font-size="13" font-weight="600" letter-spacing="2.6" fill="#7DD3FC">TEMPEXTAI · NETWORK TOOL</text>
+          font-size="13" font-weight="600" letter-spacing="2.4" fill="#7DD3FC">TEMPEXTAI · NETWORK &amp; AI AGENT DIAGNOSTICS · APACHE-2.0</text>
     <text x="0" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
-          font-size="62" font-weight="800" letter-spacing="-1.2" fill="#F1F5F9">WirePulse</text>
+          font-size="60" font-weight="800" letter-spacing="-1.2" fill="#F1F5F9">WirePulse</text>
     <text x="2" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
-          font-size="19" font-weight="400" fill="#94A3B8">Terminal speed tests with explicit payload budgets, loaded latency, and local SQLite history.</text>
-    <!-- Capability pills -->
-    <g transform="translate(0, 124)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="600">
-      <rect x="0" y="0" width="166" height="28" rx="6" fill="#132440" stroke="#284770"/>
-      <text x="83" y="18.5" text-anchor="middle" fill="#7DD3FC">Zero Auto-Transfers</text>
+          font-size="18.5" font-weight="400" fill="#A6B7CD">Terminal speed, AI endpoint quality (QoS), model verification, on-demand refresh, and MCP.</text>
 
-      <rect x="178" y="0" width="144" height="28" rx="6" fill="#112A32" stroke="#23575C"/>
-      <text x="250" y="18.5" text-anchor="middle" fill="#6EE7B7">Loaded Latency</text>
+    <g transform="translate(0, 128)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">
+      <rect x="0" y="0" width="154" height="29" rx="6" fill="#112A32" stroke="#23575C"/>
+      <text x="77" y="19" text-anchor="middle" fill="#6EE7B7">Endpoint QoS 0-100</text>
 
-      <rect x="334" y="0" width="146" height="28" rx="6" fill="#1D1E3A" stroke="#3E3B75"/>
-      <text x="407" y="18.5" text-anchor="middle" fill="#C4B5FD">CI / SLA Gates</text>
+      <rect x="165" y="0" width="166" height="29" rx="6" fill="#132440" stroke="#284770"/>
+      <text x="248" y="19" text-anchor="middle" fill="#7DD3FC">Model Verify + Refresh</text>
 
-      <rect x="492" y="0" width="142" height="28" rx="6" fill="#17243A" stroke="#2E4566"/>
-      <text x="563" y="18.5" text-anchor="middle" fill="#CBD5E1">Rust 2024 · TUI</text>
+      <rect x="342" y="0" width="138" height="29" rx="6" fill="#1D1E3A" stroke="#3E3B75"/>
+      <text x="411" y="19" text-anchor="middle" fill="#C4B5FD">Stdio MCP Server</text>
+
+      <rect x="491" y="0" width="152" height="29" rx="6" fill="#17243A" stroke="#2E4566"/>
+      <text x="567" y="19" text-anchor="middle" fill="#CBD5E1">Zero Auto-Traffic</text>
     </g>
+
+    <text x="2" y="186" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#8299B5">
+      wirepulse models list  ·  models refresh  ·  models verify  ·  probe --preset ai  ·  mcp
+    </text>
   </g>
 
-  <!-- Right-side stylized live telemetry card -->
-  <g transform="translate(876, 52)">
-    <rect x="0" y="0" width="272" height="196" rx="14" fill="#0B1426" stroke="#243B5E" stroke-width="1.5"/>
-    <circle cx="18" cy="18" r="4" fill="#475569"/>
-    <circle cx="32" cy="18" r="4" fill="#475569"/>
-    <circle cx="46" cy="18" r="4" fill="#475569"/>
-    <text x="254" y="22" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-          font-size="11" fill="#64748B">wirepulse v1.0.0</text>
-    <line x1="12" y1="34" x2="260" y2="34" stroke="#1E3354" stroke-width="1"/>
+  <!-- Right-side speed + agent telemetry card -->
+  <g transform="translate(866, 40)">
+    <rect x="0" y="0" width="292" height="244" rx="14" fill="#0B1426" stroke="#243B5E" stroke-width="1.5"/>
+    <circle cx="18" cy="18" r="4" fill="#FF5F56"/>
+    <circle cx="32" cy="18" r="4" fill="#FFBD2E"/>
+    <circle cx="46" cy="18" r="4" fill="#27C93F"/>
+    <text x="276" y="22" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="11" fill="#7A90AC">wirepulse · cli + mcp</text>
+    <line x1="12" y1="34" x2="280" y2="34" stroke="#1E3354" stroke-width="1"/>
 
-    <!-- Mini KPI row -->
-    <text x="18" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#7DD3FC">PING</text>
-    <text x="18" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F8FAFC">16.9 ms</text>
+    <text x="18" y="55" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#7DD3FC">PING</text>
+    <text x="18" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#F8FAFC">16.9 ms</text>
 
-    <text x="108" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#34D399">DOWN</text>
-    <text x="108" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F8FAFC">349 Mbps</text>
+    <text x="108" y="55" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#34D399">DOWN</text>
+    <text x="108" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#F8FAFC">349 Mbps</text>
 
-    <text x="204" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#C4B5FD">UP</text>
-    <text x="204" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F8FAFC">74.6</text>
+    <text x="210" y="55" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#C4B5FD">QoS</text>
+    <text x="210" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#34D399">96 EXC</text>
+
+    <!-- Mini agent verify panel -->
+    <rect x="16" y="88" width="260" height="72" rx="8" fill="#0F1C33" stroke="#223A5C"/>
+    <text x="26" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#7DD3FC">MODELS VERIFY · ZERO API KEYS</text>
+    <text x="26" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#E2E8F0">Anthropic  QoS 96  p95 34ms</text>
+    <text x="26" y="144" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#E2E8F0">OpenAI     QoS 94  p95 41ms</text>
 
     <!-- Waveform plot -->
-    <path d="M 18 158 L 18 136 L 44 128 L 70 132 L 96 112 L 122 118 L 148 104 L 174 108 L 200 96 L 226 102 L 254 92 L 254 158 Z"
+    <path d="M 18 214 L 18 196 L 54 188 L 90 192 L 128 178 L 166 184 L 204 174 L 242 178 L 274 170 L 274 214 Z"
           fill="url(#pulseFill)"/>
-    <path d="M 18 136 L 44 128 L 70 132 L 96 112 L 122 118 L 148 104 L 174 108 L 200 96 L 226 102 L 254 92"
-          fill="none" stroke="url(#pulse)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="254" cy="92" r="4" fill="#A78BFA"/>
+    <path d="M 18 196 L 54 188 L 90 192 L 128 178 L 166 184 L 204 174 L 242 178 L 274 170"
+          fill="none" stroke="url(#pulse)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="274" cy="170" r="3.8" fill="#A78BFA"/>
 
-    <line x1="18" y1="164" x2="254" y2="164" stroke="#1E3354" stroke-width="1"/>
-    <text x="18" y="182" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">R Run · E Route · I Insights · W Save</text>
+    <line x1="16" y1="220" x2="276" y2="220" stroke="#1E3354" stroke-width="1"/>
+    <text x="16" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">R Run · N Providers/Models · W Save</text>
   </g>
 </svg>

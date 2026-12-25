@@ -1,0 +1,709 @@
+//! Zero-dependency stdio JSON-RPC 2.0 Model Context Protocol (MCP) server.
+//!
+//! Defaults strictly to offline, read-only agent tools (`speed_routes`,
+//! `speed_history`, `speed_doctor`, `models_list`). Active network tools
+//! (`endpoint_probe`, `models_verify`, `models_refresh`) fail closed unless the
+//! operator explicitly starts `wirepulse mcp` with `--allow-probes` and/or
+//! `--allow-refresh` (and without `--offline`).
+
+use crate::{
+    Result, history,
+    models_cmd::{self, VerifyRequest},
+    options::{McpCommand, Options, ProbePresetArg, SaveMode, Settings},
+    probe::{self, ProbeArgs},
+    routes,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    process::ExitCode,
+    time::Duration,
+};
+use wirepulse_core::{
+    ModelFilter, ProbeGrant, ProbePolicy, VERSION, inspect_agent_env, inspect_dual_stack,
+    proxy_env_present,
+};
+
+const MAX_MCP_LINE_BYTES: usize = 64 * 1024;
+const MAX_MCP_MESSAGES: usize = 10_000;
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[serde(default)]
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Clone, Copy)]
+struct McpPolicy {
+    offline: bool,
+    no_save: bool,
+    allow_probes: bool,
+    allow_refresh: bool,
+    allow_local: bool,
+    allow_insecure_http: bool,
+}
+
+fn negotiate_protocol(params: &Value) -> &'static str {
+    match params.get("protocolVersion").and_then(Value::as_str) {
+        Some("2024-11-05") => "2024-11-05",
+        Some("2025-03-26") => "2025-03-26",
+        Some("2025-06-18") => "2025-06-18",
+        _ => DEFAULT_PROTOCOL_VERSION,
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "speed_routes",
+                "description": "List direct Cloudflare and six regional speed-test routes with payload budgets and a local time-zone suggestion. Strictly offline.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size_mb": { "type": "integer", "enum": [25, 50, 100] },
+                        "privacy": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "speed_history",
+                "description": "Read saved local SQLite speed-test history with optional route/date filtering. Redacts identifiers by default.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "route": { "type": "string" },
+                        "since": { "type": "string" },
+                        "until": { "type": "string" },
+                        "privacy": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "speed_doctor",
+                "description": "Inspect offline SQLite health, ambient proxy/CA configuration, and local IPv4/IPv6/VPN interface balance with zero outbound packets.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "agent_env": { "type": "boolean" },
+                        "dual_stack": { "type": "boolean" },
+                        "privacy": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "models_list",
+                "description": "Query and filter the local/cached AI model catalogue (pricing, context window, max output, reasoning, tool_call, structured_output, release date). Strictly offline.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "query": { "type": "string" },
+                        "min_context": { "type": "integer", "minimum": 1 },
+                        "max_input_cost": { "type": "number", "minimum": 0 },
+                        "reasoning": { "type": "boolean" },
+                        "tools": { "type": "boolean" },
+                        "structured": { "type": "boolean" },
+                        "open_weights": { "type": "boolean" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    }
+                }
+            },
+            {
+                "name": "models_refresh",
+                "description": "Download the current public models.dev catalogue on demand (16 MiB cap, anonymous GET, zero redirects) and update the local 0600 cache. Requires --allow-refresh unless dry_run=true.",
+                "annotations": { "readOnlyHint": false, "idempotentHint": true, "openWorldHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "dry_run": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "endpoint_probe",
+                "description": "Measure credential-free edge transport latency (DNS, TCP, TLS, HEAD, warm RTT, p95, p99, loss, transport QoS) for AI or developer endpoints. Requires --allow-probes unless dry_run=true.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": false, "openWorldHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "preset": { "type": "string", "enum": ["ai", "dev"] },
+                        "targets": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 30 },
+                        "hops": { "type": "boolean" },
+                        "privacy": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "models_verify",
+                "description": "Combine credential-free endpoint transport QoS verification with filtered current model specifications. Requires --allow-probes unless dry_run=true.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": false, "openWorldHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "preset": { "type": "string", "enum": ["ai", "dev"] },
+                        "targets": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
+                        "provider": { "type": "string" },
+                        "query": { "type": "string" },
+                        "min_context": { "type": "integer", "minimum": 1 },
+                        "max_input_cost": { "type": "number", "minimum": 0 },
+                        "reasoning": { "type": "boolean" },
+                        "tools": { "type": "boolean" },
+                        "structured": { "type": "boolean" },
+                        "open_weights": { "type": "boolean" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 30 },
+                        "hops": { "type": "boolean" },
+                        "refresh": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" }
+                    }
+                }
+            }
+        ]
+    })
+}
+
+fn mcp_tool_result(payload: &Value, is_error: bool) -> Value {
+    let text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload,
+        "isError": is_error,
+    })
+}
+
+fn parse_preset(val: Option<&str>) -> std::result::Result<Option<ProbePresetArg>, String> {
+    match val {
+        None => Ok(None),
+        Some("ai") => Ok(Some(ProbePresetArg::Ai)),
+        Some("dev") => Ok(Some(ProbePresetArg::Dev)),
+        Some(other) => Err(format!("Unknown preset `{other}`; choose `ai` or `dev`")),
+    }
+}
+
+fn parse_targets(val: Option<&Value>) -> std::result::Result<Vec<String>, String> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "`targets` must be an array of hostnames or URLs".to_owned())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "Each entry in `targets` must be a string".to_owned())?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_filter(args: &Value) -> ModelFilter {
+    ModelFilter {
+        provider: args
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+        min_context: args.get("min_context").and_then(Value::as_u64),
+        max_input_cost: args.get("max_input_cost").and_then(Value::as_f64),
+        reasoning: args
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        tool_call: args.get("tools").and_then(Value::as_bool).unwrap_or(false),
+        structured_output: args
+            .get("structured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        open_weights: args
+            .get("open_weights")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(50),
+    }
+}
+
+fn parse_count(args: &Value) -> std::result::Result<u8, String> {
+    let raw = args.get("count").and_then(Value::as_u64).unwrap_or(3);
+    let count = u8::try_from(raw).map_err(|_| "count must be between 1 and 30".to_owned())?;
+    if !(1..=30).contains(&count) {
+        return Err("count must be between 1 and 30".into());
+    }
+    Ok(count)
+}
+
+fn tool_speed_routes(args: &Value, settings: &Settings) -> std::result::Result<Value, String> {
+    let size = args
+        .get("size_mb")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(settings.size);
+    let private = args
+        .get("privacy")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.private);
+    routes::routes_json(settings.route, size, private).map_err(|e| e.to_string())
+}
+
+fn tool_speed_history(args: &Value, settings: &Settings) -> std::result::Result<Value, String> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(20)
+        .clamp(1, 200);
+    let route = match args.get("route").and_then(Value::as_str) {
+        Some(raw) => Some(raw.parse::<wirepulse_core::Route>()?),
+        None => None,
+    };
+    let privacy = args.get("privacy").and_then(Value::as_bool).unwrap_or(true);
+    let filter = history::Filter {
+        since: args.get("since").and_then(Value::as_str).map(str::to_owned),
+        until: args.get("until").and_then(Value::as_str).map(str::to_owned),
+        route,
+        offset: 0,
+    };
+    let (total_saved, total_matching, mut runs) =
+        history::read_filtered(&settings.path, limit, privacy, &filter)
+            .map_err(|e| e.to_string())?;
+    if privacy {
+        for r in &mut runs {
+            r.redact();
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "privacy_mode": privacy,
+        "total_saved": total_saved,
+        "total_matching": total_matching,
+        "returned": runs.len(),
+        "runs": runs,
+    }))
+}
+
+async fn tool_speed_doctor(
+    args: &Value,
+    settings: &Settings,
+) -> std::result::Result<Value, String> {
+    let privacy = args
+        .get("privacy")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.private);
+    let check_env = args
+        .get("agent_env")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let check_dual = args
+        .get("dual_stack")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let (sqlite, storage_err) = match history::check(&settings.path) {
+        Ok(state) => (state, None),
+        Err(err) => ("error", Some(err.to_string())),
+    };
+    let mut doc = json!({
+        "ok": storage_err.is_none(),
+        "version": VERSION,
+        "sqlite": sqlite,
+        "network": "skipped",
+        "proxy_env_present": proxy_env_present(),
+        "proxied": settings.transport.is_proxied(),
+    });
+    if let Some(map) = doc.as_object_mut() {
+        if check_env {
+            let env_rep = inspect_agent_env(&settings.transport.ca_certs, privacy);
+            if env_rep.has_errors() {
+                map.insert("ok".into(), json!(false));
+            }
+            map.insert(
+                "agent_env".into(),
+                serde_json::to_value(env_rep).map_err(|e| e.to_string())?,
+            );
+        }
+        if check_dual {
+            let ds = inspect_dual_stack(&[], privacy).await;
+            map.insert(
+                "dual_stack".into(),
+                serde_json::to_value(ds).map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(err) = storage_err {
+            map.insert("error".into(), json!(err));
+        }
+    }
+    Ok(doc)
+}
+
+async fn tool_models_refresh(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if dry_run {
+        return Ok(models_cmd::refresh_dry_run_payload(settings));
+    }
+    if policy.offline {
+        return Err("Offline mode forbids models_refresh (pass dry_run=true to preview)".into());
+    }
+    if policy.no_save || settings.save == SaveMode::Disabled {
+        return Err("--no-save forbids writing the local model cache".into());
+    }
+    if !policy.allow_refresh {
+        return Err(
+            "models_refresh is disabled by default; start `wirepulse mcp --allow-refresh` to permit on-demand updates"
+                .into(),
+        );
+    }
+    let (_, summary) = models_cmd::execute_refresh(settings, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(summary)
+}
+
+async fn tool_endpoint_probe(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    let targets_raw = parse_targets(args.get("targets"))?;
+    let mut preset = parse_preset(args.get("preset").and_then(Value::as_str))?;
+    if targets_raw.is_empty() && preset.is_none() {
+        preset = Some(ProbePresetArg::Ai);
+    }
+    let count = parse_count(args)?;
+    let hops = args.get("hops").and_then(Value::as_bool).unwrap_or(false);
+    let privacy = args
+        .get("privacy")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.private);
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let probe_policy = ProbePolicy {
+        allow_local: policy.allow_local,
+        allow_insecure_http: policy.allow_insecure_http,
+    };
+    let probe_args = ProbeArgs {
+        targets: &targets_raw,
+        preset,
+        set: None,
+        targets_json: None,
+        harness: None,
+        count,
+        hops,
+        allow_local: policy.allow_local,
+        allow_insecure_http: policy.allow_insecure_http,
+    };
+    let targets =
+        probe::resolve_targets(&probe_args, settings, probe_policy).map_err(|e| e.to_string())?;
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "scope": "edge_transport_only",
+            "measures_inference": false,
+            "samples_per_target": count,
+            "hops": hops,
+            "targets": targets,
+        }));
+    }
+    if policy.offline {
+        return Err("Offline mode forbids endpoint_probe (pass dry_run=true to preview)".into());
+    }
+    if !policy.allow_probes {
+        return Err(
+            "endpoint_probe is disabled by default; start `wirepulse mcp --allow-probes` to permit edge transport probes"
+                .into(),
+        );
+    }
+    let timeout = settings.timeout.min(Duration::from_secs(60));
+    let grant = ProbeGrant::new(targets, count, settings.ip_family, probe_policy, timeout)?
+        .with_transport(settings.transport.clone())
+        .with_privacy(privacy)
+        .with_hops(hops);
+    let mut rep = grant.run().await?;
+    if privacy {
+        rep.redact();
+    }
+    serde_json::to_value(rep).map_err(|e| e.to_string())
+}
+
+async fn tool_models_verify(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    let targets_raw = parse_targets(args.get("targets"))?;
+    let preset = parse_preset(args.get("preset").and_then(Value::as_str))?;
+    let filter = parse_filter(args);
+    let count = parse_count(args)?;
+    let hops = args.get("hops").and_then(Value::as_bool).unwrap_or(false);
+    let refresh = args
+        .get("refresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let probe_policy = ProbePolicy {
+        allow_local: policy.allow_local,
+        allow_insecure_http: policy.allow_insecure_http,
+    };
+    let req = VerifyRequest {
+        targets: &targets_raw,
+        preset,
+        set: None,
+        targets_json: None,
+        harness: None,
+        filter: &filter,
+        count,
+        hops,
+        refresh,
+        allow_local: policy.allow_local,
+        allow_insecure_http: policy.allow_insecure_http,
+    };
+    if dry_run {
+        return models_cmd::verify_dry_run_payload(&req, settings, probe_policy)
+            .map_err(|e| e.to_string());
+    }
+    if policy.offline {
+        return Err("Offline mode forbids models_verify (pass dry_run=true to preview)".into());
+    }
+    if !policy.allow_probes {
+        return Err(
+            "models_verify is disabled by default; start `wirepulse mcp --allow-probes` to permit endpoint verification"
+                .into(),
+        );
+    }
+    if refresh && !policy.allow_refresh {
+        return Err(
+            "models_verify with refresh=true requires both --allow-probes and --allow-refresh"
+                .into(),
+        );
+    }
+    let (probe_report, verified, catalog_refreshed) =
+        models_cmd::execute_verify(&req, settings, probe_policy)
+            .await
+            .map_err(|e| e.to_string())?;
+    let all_ok = probe_report.results.iter().all(|r| r.transport_ok);
+    Ok(json!({
+        "ok": all_ok,
+        "scope": "edge_transport_and_catalog_metadata",
+        "measures_inference": false,
+        "catalog_refreshed": catalog_refreshed,
+        "verified": verified,
+        "probe_report": probe_report,
+    }))
+}
+
+async fn dispatch_tool(
+    name: &str,
+    arguments: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> Value {
+    let outcome: std::result::Result<Value, String> = match name {
+        "speed_routes" => tool_speed_routes(arguments, settings),
+        "speed_history" => tool_speed_history(arguments, settings),
+        "speed_doctor" => tool_speed_doctor(arguments, settings).await,
+        "models_list" => {
+            let filter = parse_filter(arguments);
+            models_cmd::build_local_list_payload(&filter, None).map_err(|e| e.to_string())
+        }
+        "models_refresh" => tool_models_refresh(arguments, settings, policy).await,
+        "endpoint_probe" => tool_endpoint_probe(arguments, settings, policy).await,
+        "models_verify" => tool_models_verify(arguments, settings, policy).await,
+        other => Err(format!("Unknown MCP tool `{other}`")),
+    };
+    match outcome {
+        Ok(val) => mcp_tool_result(&val, false),
+        Err(msg) => mcp_tool_result(&json!({ "ok": false, "error": msg }), true),
+    }
+}
+
+async fn handle_request(req: RpcRequest, settings: &Settings, policy: McpPolicy) -> Option<Value> {
+    let id = req.id?;
+    if req.jsonrpc.as_deref().is_some_and(|v| v != "2.0") {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32600, "message": "Invalid Request: expected jsonrpc 2.0" }
+        }));
+    }
+    match req.method.as_str() {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": negotiate_protocol(&req.params),
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": {
+                    "name": "wirepulse",
+                    "version": VERSION
+                },
+                "instructions": "Offline-first speed, endpoint QoS, and model verification server. Network tools fail closed unless explicitly opted in."
+            }
+        })),
+        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": tool_definitions()
+        })),
+        "tools/call" => {
+            let Some(name) = req.params.get("name").and_then(Value::as_str) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Missing string tool name" }
+                }));
+            };
+            let arguments = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !arguments.is_object() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Tool arguments must be a JSON object" }
+                }));
+            }
+            let result = dispatch_tool(name, &arguments, settings, policy).await;
+            Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        }
+        other => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {other}") }
+        })),
+    }
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, out: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    out.clear();
+    let mut too_long = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(if out.is_empty() && !too_long {
+                None
+            } else {
+                Some(!too_long)
+            });
+        }
+        let newline_pos = buf.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(buf.len(), |pos| pos + 1);
+        let slice = buf.get(..take).unwrap_or(&[]);
+        if !too_long {
+            if out.len().saturating_add(slice.len()) > MAX_MCP_LINE_BYTES {
+                too_long = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(slice);
+            }
+        }
+        reader.consume(take);
+        if newline_pos.is_some() {
+            return Ok(Some(!too_long));
+        }
+    }
+}
+
+fn write_rpc_line(reply: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(reply)?;
+    bytes.push(b'\n');
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&bytes)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+pub async fn run(args: &Options, settings: &Settings, cmd: &McpCommand) -> Result<ExitCode> {
+    let policy = McpPolicy {
+        offline: args.offline,
+        no_save: args.no_save,
+        allow_probes: cmd.allow_probes,
+        allow_refresh: cmd.allow_refresh,
+        allow_local: cmd.allow_local,
+        allow_insecure_http: cmd.allow_insecure_http,
+    };
+    let mut reader = BufReader::new(io::stdin());
+    let mut line_buf = Vec::with_capacity(4096);
+
+    for _ in 0..MAX_MCP_MESSAGES {
+        let Some(within_cap) = read_bounded_line(&mut reader, &mut line_buf)? else {
+            break;
+        };
+        if !within_cap {
+            write_rpc_line(&json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Request line exceeds 64 KiB cap" }
+            }))?;
+            continue;
+        }
+        let text = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s.trim(),
+            Err(_) => {
+                write_rpc_line(&json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": "Invalid UTF-8 in JSON-RPC request" }
+                }))?;
+                continue;
+            }
+        };
+        if text.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RpcRequest>(text) {
+            Ok(req) => {
+                if let Some(reply) = handle_request(req, settings, policy).await {
+                    write_rpc_line(&reply)?;
+                }
+            }
+            Err(_) => {
+                write_rpc_line(&json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                }))?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

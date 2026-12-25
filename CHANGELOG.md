@@ -7,6 +7,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- **Agent model verification and on-demand catalogue refresh (`wirepulse models`):** Added `models list` (offline filtering by provider, substring, context window, input cost, reasoning, tool calling, structured output, and open weights), `models refresh` (anonymous on-demand `https://models.dev/api.json` download with `16 MiB` cap, `15 s` timeout, zero redirects/retries, `0600` atomic cache at `~/.wirepulse/models-cache.json`, `--dry-run` preview, and exit `3` denial under `--offline` or `--no-save`), and `models verify` combining SSRF-pinned edge transport QoS with current model metadata (`measures_inference: false`).
+- **Stdio MCP server (`wirepulse mcp`):** Added a zero-dependency JSON-RPC 2.0 MCP server over stdio (`64 KiB` line cap, 7 tools) exposing offline read-only tools (`speed_routes`, `speed_history`, `speed_doctor`, `models_list`) by default and fail-closed opt-in network tools (`endpoint_probe`, `models_verify`, `models_refresh`) behind `--allow-probes` and `--allow-refresh`.
+- **Rust SDK expansion (`wirepulse-core` & `wirepulse-engine`):** Added single-use `CatalogRefreshGrant`, `ModelFilter`, `ModelCatalogEntry`, `EndpointModelReport`, `summarize_verification`, `fetch_model_catalog`, runnable doctests, and `crates/core/examples/agent_model_probe.rs`.
+- **Developer, MCP, and release documentation:** Added [guides/sdk.md](guides/sdk.md), [guides/mcp.md](guides/mcp.md), [guides/models-and-agents.md](guides/models-and-agents.md), [guides/releases.md](guides/releases.md), `assets/agent-mcp-flow.svg`, `assets/cli-models-agent.png`, updated hero `assets/banner.svg`, and expanded `assets/demo.gif`.
 - **Credential-free edge transport probes (`wirepulse probe`):** Stateless HTTP `HEAD` probe splitting DNS lookup (`dns_ms`), TCP connect (`tcp_ms`), TLS handshake (`tls_ms`), HTTP header (`http_header_ms`), combined `cold_ms`, warm keep-alive median (`warm_median_ms`), warm jitter (`jitter_ms`), and HTTP status class (`401`/`403`/`404`/`405`/`3xx` decoupled from `transport_ok`), with transparent offline-previewable presets (`--preset ai|dev`), user-defined `config.json` `probe_sets` (`--set <NAME>`), custom targets, `--max-ping`/`--max-jitter` SLA assertions, `--csv`/`--simple`/`--json`/`--ndjson`/`--privacy`, and single-use `wirepulse_core::ProbeGrant`.
 - **Single-resolve SSRF hardening:** WHATWG URL canonicalization via `reqwest::Url::parse`, full-answer DNS validation prior to IP-family filtering, fail-closed `PinnedResolver`, explicit `--allow-local` and `--allow-insecure-http` gates, unconditional blocking of link-local/cloud metadata ranges, and IPv4-policy unwrapping across embedded-IPv4 IPv6 prefixes (`::ffff:0:0/96`, SIIT, IPv4-compatible, NAT64, 6to4).
 - **Environment and dual-stack diagnostics (`wirepulse doctor --agent-env --dual-stack`):** Read-only audit of proxy environment variables, uppercase/lowercase conflicts, missing loopback `NO_PROXY` entries, and PEM/X.509 CA bundles with zero outbound traffic; ambient `proxy_env_present` on `doctor`, `support-summary`, and `probe`; local interface IPv4/IPv6/VPN inspection (`--dual-stack`); and opt-in `--loopback-port <PORT>` parity checks (`127.0.0.1` vs `::1`).
@@ -19,15 +23,21 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **SDK budget example (`budget_preview`):** `cargo run --example budget_preview -p wirepulse-core` prints the planned download, upload, and hosts for every route and size. It sends no network traffic.
 - **Documentation:** Added and updated [guides/probes.md](guides/probes.md) and [guides/cli.md](guides/cli.md) covering phase-split probes, `doctor --agent-env`/`--dual-stack`, explicit proxy/CA flags, SSRF controls, and `ProbeGrant` SDK usage.
 - **Themes guide:** [guides/themes.md](guides/themes.md) lists contrast ratios for all eight themes and explains the color and ASCII settings.
+- **Privacy and storage guide:** [guides/privacy-and-storage.md](guides/privacy-and-storage.md) documents exact per-provider HTTP headers, zero-traffic startup, save modes, SQLite schema, and `PRAGMA secure_delete = ON` with `VACUUM`.
+- **Automation examples:** Added [examples/ndjson_stream_parse.py](examples/ndjson_stream_parse.py) and [examples/sla_gate.sh](examples/sla_gate.sh) plus runnable rustdoc examples on `wirepulse_core::Grant`.
 
 ### Changed
 
 - **`--preset ai` targets:** Probes each provider's `/models` route instead of the site root, and adds `api.x.ai`.
-- **Dashboard contrast:** Secondary text on selected rows and active metric cards now uses the primary text color.
+- **Dashboard contrast and idle loop:** Secondary text on selected rows and active metric cards uses primary text ink; `nord`, `gruvbox`, and `solarized-dark` alert tones meet `>= 4.5:1` WCAG AA contrast; the interactive dashboard redraws only on dirty state with reusable braille buffers and periodic idle cache trimming (`0 Hz` idle).
+- **Release footprint:** Switched release optimization to `opt-level = "s"` with `lto = "fat"`, trimmed `jiff` and `rusqlite` feature flags, and removed redundant PEM certificate storage.
 
 ### Fixed
 
 - **`--color` with `NO_COLOR`:** `--color` now turns color on in the dashboard even when `NO_COLOR` is set.
+- **OS-native TLS root isolation:** Direct TLS probes and transfers load OS root certificates without reading ambient `SSL_CERT_FILE` or `SSL_CERT_DIR` unless `--use-env-ca` is explicitly passed.
+- **Hop trace teardown and CA diagnostics:** `hops` closes stdout before waiting and bounds timeout termination; `doctor --agent-env` opens CA bundle paths non-blockingly after verifying regular file metadata.
+- **TUI input and ABI:** Added `Tab` and `Backspace` key mappings and output-thread polling across `opentui-term-sys`.
 
 ## [1.0.0] - 2026-12-19
 

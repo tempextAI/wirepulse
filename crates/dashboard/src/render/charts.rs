@@ -196,7 +196,9 @@ impl Canvas<'_> {
         }
         let (floor, span) = scale(low, high);
         let cols = idx(first.w);
-        let mut dots = vec![0u8; cols * idx(rows)];
+        let cells = cols * idx(rows);
+        self.scratch.braille_dots.clear();
+        self.scratch.braille_dots.resize(cells, 0);
         let x_at = |i| i * (cols * 2 - 1) / (trace.values.len() - 1);
         let mut prev = None;
         let mut marker = None;
@@ -222,7 +224,7 @@ impl Canvas<'_> {
                 if let Some(&bit) = [[1u8, 2, 4, 64], [8, 16, 32, 128]]
                     .get(col % 2)
                     .and_then(|column| column.get(row % 4))
-                    && let Some(cell) = dots.get_mut(row / 4 * cols + col / 2)
+                    && let Some(cell) = self.scratch.braille_dots.get_mut(row / 4 * cols + col / 2)
                 {
                     *cell |= bit;
                 }
@@ -230,6 +232,7 @@ impl Canvas<'_> {
             prev = Some((x, y));
         }
         let cursor = marker.map(|(x, _)| x);
+        let dots = std::mem::take(&mut self.scratch.braille_dots);
         for (y, row) in dots.chunks(cols).enumerate() {
             for (x, &mask) in row.iter().enumerate() {
                 let selected = Some(x) == cursor;
@@ -262,5 +265,6 @@ impl Canvas<'_> {
                 );
             }
         }
+        self.scratch.braille_dots = dots;
     }
 }

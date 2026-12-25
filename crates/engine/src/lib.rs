@@ -6,6 +6,7 @@ mod env_diag;
 mod events;
 mod hops;
 mod loaded;
+mod model_catalog;
 mod probe;
 mod profile;
 mod qos;
@@ -25,6 +26,7 @@ pub use hops::{
     trace_hops,
 };
 pub use loaded::MAX_LOADED_PROBES_PER_DIRECTION;
+pub use model_catalog::{MAX_MODEL_CATALOG_BYTES, MODEL_CATALOG_URL, fetch_model_catalog};
 pub use probe::{
     DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS, ModelCost,
     ModelSpec, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
@@ -34,7 +36,7 @@ pub use qos::{QosBand, QosInput, TransportQos, TransportQosFactors, compute_tran
 pub use route::Route;
 pub use transport::{
     MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, ProxyMode, TransportConfig, ValidatedTransport,
-    redacted_proxy_url, validate_proxy_url,
+    redacted_proxy_url, trim_idle_caches, validate_proxy_url,
 };
 
 use reqwest::{Client, RequestBuilder, StatusCode, header};
@@ -219,9 +221,12 @@ pub(crate) fn classify_reqwest_error(error: &reqwest::Error, proxied: bool) -> E
     if error.is_timeout() {
         return Error::Timeout;
     }
+    const MAX_ERROR_SOURCE_DEPTH: usize = 16;
     let mut source = std::error::Error::source(error);
-    let mut depth = 0_u8;
-    while let Some(err) = source {
+    for _ in 0..MAX_ERROR_SOURCE_DEPTH {
+        let Some(err) = source else {
+            break;
+        };
         if err.downcast_ref::<rustls::Error>().is_some() {
             return Error::Tls;
         }
@@ -239,10 +244,6 @@ pub(crate) fn classify_reqwest_error(error: &reqwest::Error, proxied: bool) -> E
         }
         if msg.contains("proxy") || msg.contains("tunnel") || msg.contains("407") {
             return Error::Proxy;
-        }
-        depth = depth.saturating_add(1);
-        if depth >= 16 {
-            break;
         }
         source = err.source();
     }

@@ -67,6 +67,8 @@ extern "C" {
 #define OT_KEYCODE_ESC 11u
 #define OT_KEYCODE_DELETE 12u
 #define OT_KEYCODE_CTRL_C 13u
+#define OT_KEYCODE_TAB 14u
+#define OT_KEYCODE_BACKSPACE 15u
 
 typedef struct OtRenderer OtRenderer;
 typedef struct OtBuffer OtBuffer;
@@ -112,6 +114,7 @@ int32_t ot_renderer_size(const OtRenderer *handle, uint32_t *out_w, uint32_t *ou
 int32_t ot_renderer_resize(OtRenderer *handle, uint32_t width, uint32_t height);
 int32_t ot_renderer_set_color_support(OtRenderer *handle, uint8_t color_support);
 int32_t ot_renderer_present(OtRenderer *handle);
+int32_t ot_renderer_poll_output(OtRenderer *handle);
 int32_t ot_renderer_fill_rect(
     OtRenderer *handle,
     uint32_t x,

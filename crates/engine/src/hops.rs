@@ -236,12 +236,16 @@ pub async fn trace_hops(target_ip: IpAddr, privacy: bool) -> Option<HopTrace> {
     let mut limited = stdout.take(cap);
     let finished = tokio::time::timeout(HOP_TRACE_TIMEOUT, async {
         drop(limited.read_to_end(&mut bytes).await);
+        // Close our read end of stdout before waiting so a noisy traceroute
+        // exceeding MAX_HOP_TRACE_OUTPUT_BYTES gets EPIPE instead of blocking.
+        drop(limited);
         drop(child.wait().await);
     })
     .await
     .is_ok();
     if !finished {
-        drop(child.kill().await);
+        drop(child.start_kill());
+        drop(tokio::time::timeout(Duration::from_millis(500), child.wait()).await);
     }
 
     let text = String::from_utf8_lossy(&bytes);
