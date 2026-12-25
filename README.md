@@ -1,6 +1,6 @@
 ![WirePulse](assets/banner.svg)
 
-`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `188 workspace tests` · `138 headless tests` · `0 copyleft-only dependencies` · `5.90 MB macOS arm64 binary`
+`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `189 workspace tests` · `137 headless tests` · `0 copyleft-only dependencies` · `5.92 MB macOS arm64 binary`
 
 WirePulse measures terminal latency, jitter, throughput, and latency under load alongside credential-free AI endpoint quality (`transport_qos`), model verification, on-demand `models.dev` catalogue updates, and a read-only-by-default stdio MCP server. Opening the dashboard or querying models offline never transfers test data or creates files. You choose the route, IP family, and payload budget before every live run, keep results in local SQLite only when you approve, and enforce network budgets in scripts and AI agents with JSON, NDJSON streams, MCP tools, and CI/SLA exit codes.
 
@@ -101,7 +101,7 @@ All measurement, storage, core SDK, and dashboard logic enforces `#![forbid(unsa
 
 ## Verified Footprint
 
-Measured locally on macOS `arm64` (release build with full OpenTUI dashboard linked statically, bundled SQLite, TLS, model verification, and stdio MCP server, `opt-level = "s"`, `lto = "fat"`, `strip = "symbols"`, `0` embedded host-path strings): **5,900,080 bytes** on disk (`__text = 4,286,664 bytes`, down `14.9%` from `6,932,320 bytes` in `v1.0.0`) and **9,142,272 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
+Measured locally on macOS `arm64` (release build with full OpenTUI dashboard linked statically, bundled SQLite, TLS, model verification, and stdio MCP server, `opt-level = "s"`, `lto = "fat"`, `strip = "symbols"`, `0` embedded host-path strings): **5,916,592 bytes** on disk (`__text = 4,286,556 bytes`, down `14.7%` from `6,932,320 bytes` in `v1.0.0`) and **9,142,272 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
 
 | Command (`--offline`) | Output bytes | Median wall time |
 | --- | ---: | ---: |
@@ -297,7 +297,7 @@ RUSTDOCFLAGS="-D warnings" OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo 
 cargo deny --offline check
 ```
 
-Verified locally on macOS `arm64`: **188 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard` (including runnable `wirepulse-core` doctests), **138 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, `0` leaked strings in release binary and C-ABI static library, and clean `cargo deny` across all locked `crates.io` crates.
+Verified locally on macOS `arm64`: **189 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard` (including runnable `wirepulse-core` doctests), **137 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, `0` leaked strings in release binary and C-ABI static library, and clean `cargo deny` across all locked `crates.io` crates.
 
 ---
 
