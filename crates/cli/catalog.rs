@@ -43,9 +43,7 @@ pub struct ModelCatalog {
 
 /// Default local cache file written only when a user or agent runs `wirepulse models refresh`.
 pub fn local_cache_path() -> Option<PathBuf> {
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())?;
+    let home = env::home_dir().filter(|p| p.is_absolute())?;
     Some(home.join(".wirepulse").join("models-cache.json"))
 }
 
@@ -69,6 +67,11 @@ pub fn raw_catalog_stats(bytes: &[u8]) -> std::result::Result<(usize, usize), &'
 
 /// Validate and atomically save a fresh `models.dev` JSON catalogue (`0600`, symlink refusal).
 pub fn write_refreshed_cache(bytes: &[u8]) -> std::result::Result<PathBuf, String> {
+    let target = local_cache_path().ok_or_else(|| "No home directory".to_owned())?;
+    write_refreshed_cache_to(&target, bytes)
+}
+
+fn write_refreshed_cache_to(target: &Path, bytes: &[u8]) -> std::result::Result<PathBuf, String> {
     if bytes.len() > MAX_OPENCODE_CATALOG_BYTES {
         return Err("Catalogue exceeds the 16 MiB limit".into());
     }
@@ -76,7 +79,6 @@ pub fn write_refreshed_cache(bytes: &[u8]) -> std::result::Result<PathBuf, Strin
     if providers == 0 || models == 0 {
         return Err("Catalogue JSON contains no provider models".into());
     }
-    let target = local_cache_path().ok_or_else(|| "No home directory".to_owned())?;
     let parent = target
         .parent()
         .ok_or_else(|| "Invalid local cache path".to_owned())?;
@@ -96,7 +98,7 @@ pub fn write_refreshed_cache(bytes: &[u8]) -> std::result::Result<PathBuf, Strin
             .create(parent)
             .map_err(|e| format!("Cannot create cache directory: {e}"))?;
     }
-    if let Ok(meta) = fs::symlink_metadata(&target)
+    if let Ok(meta) = fs::symlink_metadata(target)
         && !meta.file_type().is_file()
     {
         return Err("Local model cache path cannot be a symbolic link".into());
@@ -122,11 +124,11 @@ pub fn write_refreshed_cache(bytes: &[u8]) -> std::result::Result<PathBuf, Strin
         return Err(format!("Failed writing local model cache: {err}"));
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp_path, &target) {
+    if let Err(err) = fs::rename(&tmp_path, target) {
         let _removed = fs::remove_file(&tmp_path);
         return Err(format!("Failed installing local model cache: {err}"));
     }
-    Ok(target)
+    Ok(target.to_path_buf())
 }
 
 /// Inspect presence and modification timestamp of `~/.wirepulse/models-cache.json`.
@@ -147,10 +149,7 @@ pub fn cache_metadata() -> (Option<PathBuf>, bool, Option<String>, Vec<&'static 
             .and_then(|t| Timestamp::try_from(t).ok())
             .map(|ts| ts.to_string());
     }
-    if let Some(home) = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
+    if let Some(home) = env::home_dir().filter(|p| p.is_absolute()) {
         let xdg_cache = env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -217,12 +216,9 @@ impl ModelCatalog {
     /// 3. Optional user overrides (`~/.wirepulse/models.json`)
     pub fn load_local() -> Self {
         let mut catalog = Self::default();
-        let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        let Some(home) = env::home_dir().filter(|p| p.is_absolute()) else {
             return catalog;
         };
-        if !home.is_absolute() {
-            return catalog;
-        }
 
         let xdg_cache = env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -483,11 +479,52 @@ impl ModelCatalog {
     }
 }
 
-fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    if path.is_symlink() {
+fn open_regular_file_nofollow(path: &Path) -> Option<File> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const FLAGS: i32 = 0o100000 | 0o4000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        ))]
+        opts.custom_flags(FLAGS);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = open_regular_file_nofollow(path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
         return None;
@@ -1014,6 +1051,53 @@ mod tests {
             let link = dir.path().join("link.json");
             std::os::unix::fs::symlink(&regular, &link)?;
             assert!(read_regular_file_capped(&link, 1024).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_refreshed_cache_enforces_0600_symlinks_and_payload_validation() -> crate::Result<()> {
+        let dir = tempdir()?;
+        let valid =
+            br#"{"openai":{"models":{"gpt-5":{"name":"GPT-5","limit":{"context":400000}}}}}"#;
+
+        let target = dir.path().join("nested").join("models-cache.json");
+        let written = write_refreshed_cache_to(&target, valid)?;
+        assert_eq!(written, target);
+        assert_eq!(fs::read(&target)?, valid);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&target)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cache file must be 0600, got {mode:o}");
+        }
+
+        assert!(write_refreshed_cache_to(&target, b"{}").is_err());
+        assert!(write_refreshed_cache_to(&target, b"not-json").is_err());
+        let oversized = vec![b' '; MAX_OPENCODE_CATALOG_BYTES + 1];
+        assert!(write_refreshed_cache_to(&target, &oversized).is_err());
+        let parent = target.parent().ok_or("parent")?;
+        let leftover_tmps = fs::read_dir(parent)?
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+
+        #[cfg(unix)]
+        {
+            let decoy = dir.path().join("decoy.json");
+            fs::write(&decoy, b"untouched")?;
+            let link_target = dir.path().join("link-cache.json");
+            std::os::unix::fs::symlink(&decoy, &link_target)?;
+            assert!(write_refreshed_cache_to(&link_target, valid).is_err());
+            assert_eq!(fs::read(&decoy)?, b"untouched");
+
+            let real_dir = dir.path().join("real-dir");
+            fs::create_dir(&real_dir)?;
+            let link_dir = dir.path().join("link-dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+            assert!(write_refreshed_cache_to(&link_dir.join("models-cache.json"), valid).is_err());
+            assert!(!real_dir.join("models-cache.json").exists());
         }
         Ok(())
     }

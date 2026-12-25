@@ -212,19 +212,60 @@ pub fn parse_targets_json(raw: &[u8], policy: ProbePolicy) -> Result<Vec<ProbeTa
     Ok(parsed)
 }
 
+fn open_targets_regular_file(path: &Path) -> Result<File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err("--targets-json path cannot be a symbolic link".into());
+    }
+    if !meta.file_type().is_file() {
+        return Err("--targets-json path must be a regular file".into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const FLAGS: i32 = 0o100000 | 0o4000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        ))]
+        opts.custom_flags(FLAGS);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err("--targets-json path must be a regular file".into());
+    }
+    Ok(file)
+}
+
 pub(crate) fn load_targets_json(path: &Path, policy: ProbePolicy) -> Result<Vec<ProbeTarget>> {
     let mut bytes = Vec::new();
     let cap = u64::try_from(MAX_TARGETS_JSON_BYTES + 1).unwrap_or(u64::MAX);
     if path.as_os_str() == "-" {
         io::stdin().take(cap).read_to_end(&mut bytes)?;
     } else {
-        if path.is_symlink() {
-            return Err("--targets-json path cannot be a symbolic link".into());
-        }
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err("--targets-json path must be a regular file".into());
-        }
+        let file = open_targets_regular_file(path)?;
         file.take(cap).read_to_end(&mut bytes)?;
     }
     parse_targets_json(&bytes, policy)

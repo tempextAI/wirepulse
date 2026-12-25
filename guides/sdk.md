@@ -82,7 +82,7 @@ async fn verify_ai_edges() -> Result<(), String> {
 ```
 
 - Bounds: `1..=16` targets, `1..=30` samples per target, `1..=60_000` ms deadline.
-- Single-resolve SSRF pinning: `ProbeTarget::parse` applies WHATWG URL parsing, rejects credentials, queries, fragments, plaintext `http://` (unless `allow_insecure_http`), and non-global IPs (unless `allow_local`). RFC 3927 link-local, RFC 6598 shared/CGNAT, IPv6 link-local (`fe80::/10`), and cloud instance metadata ranges remain blocked unconditionally.
+- Single-resolve SSRF pinning: `ProbeTarget::parse` applies WHATWG URL parsing, rejects credentials, queries, fragments, plaintext `http://` (unless `allow_insecure_http`), and non-global IPs (unless `allow_local`). RFC 3927 link-local, IPv6 link-local (`fe80::/10`), and cloud instance metadata endpoints remain blocked unconditionally even when `allow_local` is enabled; RFC 6598 shared/CGNAT addresses outside the cloud metadata endpoint are permitted only when `allow_local` is enabled.
 - Transport QoS: `compute_transport_qos(&QosInput { .. })` outputs a `0..=100` score (`excellent`, `good`, `fair`, `poor`) from warm RTT, p95 tail latency, jitter, packet loss, and reconnects. It measures network transport only and never model inference speed.
 
 ### 3. On-demand model catalogue grant (`CatalogRefreshGrant`)
@@ -110,7 +110,7 @@ fn build_refresh_grant() -> Result<CatalogRefreshGrant, String> {
 Direct TLS connections load only OS trust roots (macOS Security Framework, Linux OpenSSL/native roots, Windows Schannel) and ignore ambient `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `HTTP(S)_PROXY` variables unless explicitly enabled via `TransportConfig`:
 
 - `ProxyMode::None` (default), `ProxyMode::Explicit(url)`, or `ProxyMode::Environment`.
-- `ca_certs: Vec<PathBuf>` (up to `8` additive PEM bundles, `1 MiB` each) and `use_env_ca: bool`.
+- `ca_certs: Vec<PathBuf>` (up to `8` additive PEM bundles, `4 MiB` each) and `use_env_ca: bool`.
 - Call `trim_idle_caches()` to release cached TLS root stores and HTTP clients during idle periods.
 
 ## Runnable offline examples and rustdoc
