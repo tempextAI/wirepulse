@@ -729,7 +729,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opentui-term-sys"
-version = "1.0.0"
+version = "1.3.0"
 
 [[package]]
 name = "percent-encoding"
@@ -1637,7 +1637,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wirepulse"
-version = "1.0.0"
+version = "1.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "wirepulse-core"
-version = "1.0.0"
+version = "1.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1665,14 +1665,14 @@ dependencies = [
 
 [[package]]
 name = "wirepulse-dashboard"
-version = "1.0.0"
+version = "1.3.0"
 dependencies = [
  "opentui-term-sys",
 ]
 
 [[package]]
 name = "wirepulse-engine"
-version = "1.0.0"
+version = "1.3.0"
 dependencies = [
  "futures-util",
  "http",

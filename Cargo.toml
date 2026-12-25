@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -40,10 +40,10 @@ tokio = { version = "1", features = [
   "sync",
   "net",
 ] }
-wirepulse-core = { version = "1.0.0", path = "crates/core" }
-wirepulse-engine = { version = "1.0.0", path = "crates/engine" }
-wirepulse-dashboard = { version = "1.0.0", path = "crates/dashboard" }
-opentui-term-sys = { version = "1.0.0", path = "crates/opentui-term-sys" }
+wirepulse-core = { version = "1.3.0", path = "crates/core" }
+wirepulse-engine = { version = "1.3.0", path = "crates/engine" }
+wirepulse-dashboard = { version = "1.3.0", path = "crates/dashboard" }
+opentui-term-sys = { version = "1.3.0", path = "crates/opentui-term-sys" }
 tempfile = "3"
 
 [package]

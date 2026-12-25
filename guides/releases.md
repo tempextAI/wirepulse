@@ -6,12 +6,12 @@ This guide summarizes every published release and major `main` source milestone 
 
 | Build / Milestone | Date | Git ref | Distribution | Highlights |
 | --- | --- | --- | --- | --- |
-| **Next release (`[Unreleased]`)** | 2026-12-25 | [PR #3](https://github.com/tempextAI/wirepulse/pull/3) | Source sync | Agent `models list`/`refresh`/`verify`, `wirepulse mcp` stdio server (7 tools), `CatalogRefreshGrant` + `ModelFilter` SDK, `agent_model_probe` example, `-14.7%` binary footprint (`5.92 MB` macOS arm64), `0 Hz` idle TUI, `opentui-term-abi` 0.39.1, all-mode media & animated demo, SDK/MCP/privacy guides |
-| **v1.2 source milestone** | 2026-12-22 – 2026-12-24 | `5865f81`..`bd77e97` | `main` source | `0–100` `transport_qos`, `p95`/`p99`/loss/reconnects (30 samples), opt-in `--hops`, `--targets-json`, read-only `--harness`, `N` Providers/Models TUI overlay, `budget_preview` example (`#1`), Themes guide, `--color` over `NO_COLOR` fix |
-| **v1.1 source milestone** | 2026-12-20 – 2026-12-21 | `a89e7d0`..`3b28910` | `main` source | Credential-free `wirepulse probe` with DNS/TCP/TLS/HDR phase split, single-resolve SSRF pinning, `doctor --agent-env`/`--dual-stack`/`--loopback-port`, UTC `http_step` streaming, explicit `--proxy`/`--ca-cert` seam, CI/SLA guide |
-| **v1.0.0 (Latest published release)** | 2026-12-19 | `30d3c28` (`v1.0.0`) | GitHub Release, crates.io, Homebrew, Scoop | Interactive OpenTUI dashboard (`40×12` to widescreen braille), 8 WCAG AA themes, explicit `25/50/100` MB presets, Cloudflare + 6 regional routes, `--loaded-latency`, manual-save SQLite history, CI/SLA gates, 19 verified release assets |
+| **v1.3.0 (Latest published release)** | 2026-12-25 | `v1.3.0` | GitHub Release, Homebrew, Scoop | Agent `models list`/`refresh`/`verify`, `wirepulse mcp` stdio server (7 tools), `CatalogRefreshGrant` + `ModelFilter` SDK, `agent_model_probe` example, `-14.7%` binary footprint (`5.92 MB` macOS arm64), `0 Hz` idle TUI, `opentui-term-abi` 0.39.1 (26 C-ABI symbols), all-mode media & animated demo, SDK/MCP/privacy guides, 19 verified release assets |
+| **v1.2 source milestone** | 2026-12-22 – 2026-12-24 | `5865f81`..`bd77e97` | Included in `v1.3.0` | `0–100` `transport_qos`, `p95`/`p99`/loss/reconnects (30 samples), opt-in `--hops`, `--targets-json`, read-only `--harness`, `N` Providers/Models TUI overlay, `budget_preview` example (`#1`), Themes guide, `--color` over `NO_COLOR` fix |
+| **v1.1 source milestone** | 2026-12-20 – 2026-12-21 | `a89e7d0`..`3b28910` | Included in `v1.3.0` | Credential-free `wirepulse probe` with DNS/TCP/TLS/HDR phase split, single-resolve SSRF pinning, `doctor --agent-env`/`--dual-stack`/`--loopback-port`, UTC `http_step` streaming, explicit `--proxy`/`--ca-cert` seam, CI/SLA guide |
+| **v1.0.0** | 2026-12-19 | `30d3c28` (`v1.0.0`) | GitHub Release, crates.io, Homebrew, Scoop | Interactive OpenTUI dashboard (`40×12` to widescreen braille), 8 WCAG AA themes, explicit `25/50/100` MB presets, Cloudflare + 6 regional routes, `--loaded-latency`, manual-save SQLite history, CI/SLA gates, 19 verified release assets |
 
-## Upcoming release notes (`[Unreleased]` — Agent Verification, MCP, and Footprint)
+## v1.3.0 (`v1.3.0`, 2026-12-25 — Latest Published Release)
 
 - **Model verification and on-demand catalogue updates (`wirepulse models`):** Added offline `models list` filtering (provider, substring, context window, input price, reasoning, tool calling, structured output, open weights), explicit `models refresh` (`https://models.dev/api.json`, `16 MiB` cap, `0600` atomic cache at `~/.wirepulse/models-cache.json`), and combined `models verify` pairing edge transport QoS with current model metadata.
 - **Stdio MCP server (`wirepulse mcp`):** Zero-dependency JSON-RPC 2.0 MCP server exposing read-only offline tools (`speed_routes`, `speed_history`, `speed_doctor`, `models_list`) by default and fail-closed opt-in network tools (`endpoint_probe`, `models_verify`, `models_refresh`) behind `--allow-probes` and `--allow-refresh`.
@@ -34,7 +34,7 @@ This guide summarizes every published release and major `main` source milestone 
 - Added RFC 3339 millisecond UTC timestamps, ephemeral `run_id`, closed `ErrorClass`, `http_step` NDJSON streaming, and explicit `--proxy`, `--use-env-proxy`, `--ca-cert`, and `--use-env-ca` flags.
 - Added [guides/probes.md](probes.md), [guides/ci-sla.md](ci-sla.md), and anti-slop contributor rules (`CONTRIBUTING.md`).
 
-## v1.0.0 (`30d3c28`, 2026-12-19 — Latest Published Release)
+## v1.0.0 (`30d3c28`, 2026-12-19)
 
 - Initial public Apache-2.0 release across GitHub Releases (19 verified archives including Developer ID signed and Apple-notarized macOS Universal DMG), `crates.io` (`wirepulse`, `wirepulse-core`, `wirepulse-engine`, `wirepulse-dashboard`, `opentui-term-sys`), Homebrew (`tempextAI/tap/wirepulse`), and Scoop (`tempext/wirepulse`).
 - Interactive OpenTUI dashboard (`40×12` minimum to wide braille charts), 8 WCAG AA themes, explicit `25/50/100` MB budgets, Cloudflare plus 6 regional Hetzner/LibreSpeed routes, opt-in `--loaded-latency`, manual-save SQLite history with `PRAGMA secure_delete = ON`, and CI/SLA exit codes.

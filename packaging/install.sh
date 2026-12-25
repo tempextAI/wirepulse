@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # Checksum-verifying installer for WirePulse prebuilt release archives.
-# Usage: VERSION=1.0.0 PREFIX="$HOME/.local/bin" sh packaging/install.sh
+# Usage: VERSION=1.3.0 PREFIX="$HOME/.local/bin" sh packaging/install.sh
 set -eu
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.3.0}"
 REPO="${REPO:-tempextAI/wirepulse}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 LIBC="${LIBC:-musl}"
