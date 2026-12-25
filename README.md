@@ -1,6 +1,6 @@
 ![WirePulse](assets/banner.svg)
 
-`v1.0.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `189 workspace tests` · `137 headless tests` · `0 copyleft-only dependencies` · `5.92 MB macOS arm64 binary`
+`v1.3.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `189 workspace tests` · `137 headless tests` · `0 copyleft-only dependencies` · `5.92 MB macOS arm64 binary`
 
 WirePulse measures terminal latency, jitter, throughput, and latency under load alongside credential-free AI endpoint quality (`transport_qos`), model verification, on-demand `models.dev` catalogue updates, and a read-only-by-default stdio MCP server. Opening the dashboard or querying models offline never transfers test data or creates files. You choose the route, IP family, and payload budget before every live run, keep results in local SQLite only when you approve, and enforce network budgets in scripts and AI agents with JSON, NDJSON streams, MCP tools, and CI/SLA exit codes.
 
@@ -124,21 +124,21 @@ xychart-beta
 
 See the complete [Installation Guide](guides/install.md) for platform checksums, macOS notarization details, Windows PowerShell setup, shell completions, manual page installation, and uninstall steps.
 
-### Supported Prebuilt Binaries (`v1.0.0`)
+### Supported Prebuilt Binaries (`v1.3.0`)
 
 Every release ships standalone binaries (full interactive TUI included) alongside `SHA256SUMS.txt`:
 
 | Platform | Target triple | Archive |
 | --- | --- | --- |
-| macOS Universal (Apple Silicon + Intel) | `universal-apple-darwin` | `WirePulse-v1.0.0-macos-universal.dmg` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `wirepulse-v1.0.0-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `wirepulse-v1.0.0-x86_64-apple-darwin.tar.gz` |
-| Linux `x86_64` (static, zero glibc deps) | `x86_64-unknown-linux-musl` | `wirepulse-v1.0.0-x86_64-unknown-linux-musl.tar.gz` |
-| Linux `aarch64` (static, zero glibc deps) | `aarch64-unknown-linux-musl` | `wirepulse-v1.0.0-aarch64-unknown-linux-musl.tar.gz` |
-| Linux `x86_64` (glibc) | `x86_64-unknown-linux-gnu` | `wirepulse-v1.0.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux `aarch64` (glibc) | `aarch64-unknown-linux-gnu` | `wirepulse-v1.0.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows `x86_64` | `x86_64-pc-windows-gnu` | `wirepulse-v1.0.0-x86_64-pc-windows-gnu.zip` |
-| FreeBSD `x86_64` | `x86_64-unknown-freebsd` | `wirepulse-v1.0.0-x86_64-unknown-freebsd.tar.gz` |
+| macOS Universal (Apple Silicon + Intel) | `universal-apple-darwin` | `WirePulse-v1.3.0-macos-universal.dmg` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `wirepulse-v1.3.0-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `wirepulse-v1.3.0-x86_64-apple-darwin.tar.gz` |
+| Linux `x86_64` (static, zero glibc deps) | `x86_64-unknown-linux-musl` | `wirepulse-v1.3.0-x86_64-unknown-linux-musl.tar.gz` |
+| Linux `aarch64` (static, zero glibc deps) | `aarch64-unknown-linux-musl` | `wirepulse-v1.3.0-aarch64-unknown-linux-musl.tar.gz` |
+| Linux `x86_64` (glibc) | `x86_64-unknown-linux-gnu` | `wirepulse-v1.3.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux `aarch64` (glibc) | `aarch64-unknown-linux-gnu` | `wirepulse-v1.3.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows `x86_64` (unsigned interim `.zip`; verify `SHA256SUMS.txt`) | `x86_64-pc-windows-gnu` | `wirepulse-v1.3.0-x86_64-pc-windows-gnu.zip` |
+| FreeBSD `x86_64` | `x86_64-unknown-freebsd` | `wirepulse-v1.3.0-x86_64-unknown-freebsd.tar.gz` |
 
 ### Installers & Package Managers
 
@@ -150,7 +150,7 @@ brew install tempextAI/tap/wirepulse
 cargo binstall wirepulse
 
 # macOS / Linux / FreeBSD — checksum-verified curl installer
-curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.0.0/packaging/install.sh
+curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.3.0/packaging/install.sh
 sh install.sh
 ```
 
@@ -160,7 +160,7 @@ scoop bucket add tempext https://github.com/tempextAI/scoop-bucket
 scoop install tempext/wirepulse
 
 # Windows — checksum-verified PowerShell installer
-Invoke-WebRequest https://raw.githubusercontent.com/tempextAI/wirepulse/v1.0.0/packaging/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/tempextAI/wirepulse/v1.3.0/packaging/install.ps1 -OutFile install.ps1
 pwsh -File install.ps1
 ```
 
@@ -174,7 +174,7 @@ cargo install wirepulse --locked --no-default-features
 
 # Full interactive TUI linked against verified prebuilt opentui-term-abi C staticlib
 # See guides/opentui-abi.md for checksum verification and per-target archives
-OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.0.0-<target> cargo install wirepulse --locked
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.3.0-<target> cargo install wirepulse --locked
 ```
 
 ---

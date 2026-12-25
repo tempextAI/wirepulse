@@ -54,7 +54,7 @@ fn main() {
         eprintln!(
             "\nerror: prebuilt OpenTUI C-ABI static library ({filename}) not found for target `{target}`.\n\n\
              To build WirePulse with the interactive terminal dashboard:\n  \
-               1. Download `opentui-term-abi-v1.0.0-{target}.tar.gz` (or `.zip` on Windows) from the WirePulse release.\n  \
+               1. Download `opentui-term-abi-v1.3.0-{target}.tar.gz` (or `.zip` on Windows) from the WirePulse release.\n  \
                2. Verify its SHA-256 digest against `SHA256SUMS.txt` and extract it.\n  \
                3. Build with `OPENTUI_TERM_ABI_DIR=/path/to/extracted cargo build --release`.\n\n\
              Or build the pure-source headless CLI (zero binary dependencies) with:\n  \

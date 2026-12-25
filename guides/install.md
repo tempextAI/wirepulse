@@ -14,14 +14,14 @@ wirepulse --doctor --offline
 ### macOS / Linux / FreeBSD — Checksum-verified `curl` installer
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.0.0/packaging/install.sh
+curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.3.0/packaging/install.sh
 sh install.sh
 wirepulse --doctor --offline
 ```
 
 ### macOS — Universal DMG or tarball
 
-1. Download `WirePulse-v1.0.0-macos-universal.dmg` (or `wirepulse-v1.0.0-aarch64-apple-darwin.tar.gz` / `wirepulse-v1.0.0-x86_64-apple-darwin.tar.gz`) and `SHA256SUMS.txt` from the [Releases](https://github.com/tempextAI/wirepulse/releases) page.
+1. Download `WirePulse-v1.3.0-macos-universal.dmg` (or `wirepulse-v1.3.0-aarch64-apple-darwin.tar.gz` / `wirepulse-v1.3.0-x86_64-apple-darwin.tar.gz`) and `SHA256SUMS.txt` from the [Releases](https://github.com/tempextAI/wirepulse/releases) page.
 2. Verify the SHA-256 digest:
 
 ```sh
@@ -31,8 +31,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 3. For the `.tar.gz` archive, extract and place `wirepulse` on your `PATH`:
 
 ```sh
-tar -xzf wirepulse-v1.0.0-aarch64-apple-darwin.tar.gz
-install -m 0755 wirepulse-v1.0.0-aarch64-apple-darwin/wirepulse /usr/local/bin/wirepulse
+tar -xzf wirepulse-v1.3.0-aarch64-apple-darwin.tar.gz
+install -m 0755 wirepulse-v1.3.0-aarch64-apple-darwin/wirepulse /usr/local/bin/wirepulse
 wirepulse --doctor --offline
 ```
 
@@ -45,13 +45,13 @@ Choose `musl` for a static binary without glibc version requirements (useful on 
 ```sh
 # Example: static x86_64 Linux binary
 ARCH="x86_64-unknown-linux-musl"   # or aarch64-unknown-linux-musl / *-gnu
-curl -fsSLO "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/wirepulse-v1.0.0-${ARCH}.tar.gz"
-curl -fsSLO "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/SHA256SUMS.txt"
+curl -fsSLO "https://github.com/tempextAI/wirepulse/releases/download/v1.3.0/wirepulse-v1.3.0-${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/tempextAI/wirepulse/releases/download/v1.3.0/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
-tar -xzf "wirepulse-v1.0.0-${ARCH}.tar.gz"
+tar -xzf "wirepulse-v1.3.0-${ARCH}.tar.gz"
 mkdir -p "$HOME/.local/bin"
-install -m 0755 "wirepulse-v1.0.0-${ARCH}/wirepulse" "$HOME/.local/bin/wirepulse"
+install -m 0755 "wirepulse-v1.3.0-${ARCH}/wirepulse" "$HOME/.local/bin/wirepulse"
 wirepulse --doctor --offline
 ```
 
@@ -67,8 +67,10 @@ wirepulse --doctor --offline
 
 #### Manual `.zip` download (PowerShell)
 
+> **Unsigned Windows interim build:** `wirepulse.exe` in `v1.3.0` is not Authenticode-signed yet while Windows code signing is being provisioned. Windows SmartScreen will display an unrecognized-app warning. Always verify the `.zip` SHA-256 hash against `SHA256SUMS.txt` before extracting.
+
 ```powershell
-$ver = "1.0.0"
+$ver = "1.3.0"
 $zip = "wirepulse-v$ver-x86_64-pc-windows-gnu.zip"
 Invoke-WebRequest "https://github.com/tempextAI/wirepulse/releases/download/v$ver/$zip" -OutFile $zip
 Invoke-WebRequest "https://github.com/tempextAI/wirepulse/releases/download/v$ver/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
@@ -87,13 +89,13 @@ Windows Terminal is recommended for full 24-bit color and Unicode box drawing; u
 ### FreeBSD (`x86_64`)
 
 ```sh
-ARCHIVE="wirepulse-v1.0.0-x86_64-unknown-freebsd.tar.gz"
-fetch "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/${ARCHIVE}"
-fetch "https://github.com/tempextAI/wirepulse/releases/download/v1.0.0/SHA256SUMS.txt"
+ARCHIVE="wirepulse-v1.3.0-x86_64-unknown-freebsd.tar.gz"
+fetch "https://github.com/tempextAI/wirepulse/releases/download/v1.3.0/${ARCHIVE}"
+fetch "https://github.com/tempextAI/wirepulse/releases/download/v1.3.0/SHA256SUMS.txt"
 EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f { print $1; exit }' SHA256SUMS.txt)"
 sha256 -c "$EXPECTED" "$ARCHIVE"
 tar -xzf "$ARCHIVE"
-install -m 0755 wirepulse-v1.0.0-x86_64-unknown-freebsd/wirepulse /usr/local/bin/wirepulse
+install -m 0755 wirepulse-v1.3.0-x86_64-unknown-freebsd/wirepulse /usr/local/bin/wirepulse
 ```
 
 ### `cargo-binstall`
@@ -125,7 +127,7 @@ wirepulse run --offline --dry-run
 Download and verify the prebuilt `opentui-term-abi` C static library for your platform (see [guides/opentui-abi.md](opentui-abi.md)), then build:
 
 ```sh
-OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.0.0-<target> cargo install wirepulse --locked
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.3.0-<target> cargo install wirepulse --locked
 wirepulse --offline --no-save
 ```
 

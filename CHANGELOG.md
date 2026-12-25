@@ -5,6 +5,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-25
+
+Includes the v1.1 (`a89e7d0..3b28910`) and v1.2 (`5865f81..bd77e97`) source milestones plus Wave 3 agent model verification, on-demand `models.dev` refresh, stdio MCP server, Rust SDK expansion, footprint optimization, and all-mode documentation media.
+
 ### Added
 
 - **Agent model verification and on-demand catalogue refresh (`wirepulse models`):** Added `models list` (offline filtering by provider, substring, context window, input cost, reasoning, tool calling, structured output, and open weights), `models refresh` (anonymous on-demand `https://models.dev/api.json` download with `16 MiB` cap, `15 s` timeout, zero redirects/retries, `0600` atomic cache at `~/.wirepulse/models-cache.json`, `--dry-run` preview, and exit `3` denial under `--offline` or `--no-save`), and `models verify` combining SSRF-pinned edge transport QoS with current model metadata (`measures_inference: false`).

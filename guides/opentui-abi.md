@@ -13,11 +13,11 @@ Prebuilt WirePulse release binaries already link the full interactive OpenTUI da
 
 ## Why a C-ABI static library
 
-Rust does not guarantee a stable `.rlib` ABI across compiler versions or feature graphs. `opentui-term-abi` exports 25 synchronous, panic-safe `extern "C"` functions defined in [crates/opentui-term-sys/include/opentui_term_abi.h](../crates/opentui-term-sys/include/opentui_term_abi.h) with all internal symbols localized. Any Rust compiler meeting the workspace MSRV (`1.89+`) links `libopentui_term_abi.a` (or `opentui_term_abi.lib`) statically into a single self-contained executable with zero runtime shared-library dependencies.
+Rust does not guarantee a stable `.rlib` ABI across compiler versions or feature graphs. `opentui-term-abi` exports 26 synchronous, panic-safe `extern "C"` functions defined in [crates/opentui-term-sys/include/opentui_term_abi.h](../crates/opentui-term-sys/include/opentui_term_abi.h) with all internal symbols localized. Any Rust compiler meeting the workspace MSRV (`1.89+`) links `libopentui_term_abi.a` (or `opentui_term_abi.lib`) statically into a single self-contained executable with zero runtime shared-library dependencies.
 
 ## Verifying and linking the prebuilt library
 
-1. Download `opentui-term-abi-v1.0.0-<target>.tar.gz` (or `.zip` on Windows) and `SHA256SUMS.txt` from the matching WirePulse release.
+1. Download `opentui-term-abi-v1.3.0-<target>.tar.gz` (or `.zip` on Windows) and `SHA256SUMS.txt` from the matching WirePulse release.
 2. Verify the archive digest before extracting:
 
 ```sh
@@ -30,7 +30,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```sh
 mkdir -p vendor/opentui-term-abi
-tar -xzf opentui-term-abi-v1.0.0-aarch64-apple-darwin.tar.gz \
+tar -xzf opentui-term-abi-v1.3.0-aarch64-apple-darwin.tar.gz \
   -C vendor/opentui-term-abi --strip-components=1
 cargo build --release --locked
 ```
@@ -38,8 +38,8 @@ cargo build --release --locked
 Or extract anywhere and pass the extracted directory directly:
 
 ```sh
-tar -xzf opentui-term-abi-v1.0.0-aarch64-apple-darwin.tar.gz
-OPENTUI_TERM_ABI_DIR="$PWD/opentui-term-abi-v1.0.0-aarch64-apple-darwin" \
+tar -xzf opentui-term-abi-v1.3.0-aarch64-apple-darwin.tar.gz
+OPENTUI_TERM_ABI_DIR="$PWD/opentui-term-abi-v1.3.0-aarch64-apple-darwin" \
   cargo build --release --locked
 ```
 
