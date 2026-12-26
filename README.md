@@ -1,6 +1,6 @@
 ![WirePulse](assets/banner.svg)
 
-`v1.3.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `189 workspace tests` · `137 headless tests` · `0 copyleft-only dependencies` · `5.92 MB macOS arm64 binary`
+`v1.4.0` · `Apache-2.0` · `Rust 2024 · MSRV 1.89+` · `196 workspace tests` · `144 headless tests` · `0 copyleft-only dependencies` · `5.97 MB macOS arm64 binary`
 
 WirePulse measures terminal latency, jitter, throughput, and latency under load alongside credential-free AI endpoint quality (`transport_qos`), model verification, on-demand `models.dev` catalogue updates, and a read-only-by-default stdio MCP server. Opening the dashboard or querying models offline never transfers test data or creates files. You choose the route, IP family, and payload budget before every live run, keep results in local SQLite only when you approve, and enforce network budgets in scripts and AI agents with JSON, NDJSON streams, MCP tools, and CI/SLA exit codes.
 
@@ -52,7 +52,7 @@ All captures below show the real `wirepulse` binary running offline against 12 s
 | **Offline model filtering (`wirepulse models list`)** | Filters local `~/.wirepulse/models-cache.json`, OpenCode caches, `~/.wirepulse/models.json`, or `--targets-json` feeds by `--provider`, `--query`, `--min-context`, `--max-input-cost`, `--reasoning`, `--tools`, `--structured`, and `--open-weights` with zero network traffic. |
 | **On-demand catalogue refresh (`wirepulse models refresh`)** | Downloads `https://models.dev/api.json` (`16 MiB` cap, `15 s` timeout, anonymous GET, zero redirects) and writes `~/.wirepulse/models-cache.json` atomically (`0600`, symlink refusal). Preview with `--dry-run`; blocked with exit `3` under `--offline` or `--no-save`. |
 | **Endpoint QoS + model verification (`wirepulse models verify`)** | Pairs single-resolve SSRF-pinned edge probes (DNS, TCP, TLS, HEAD, warm RTT, `p95`, `p99`, loss, `--hops`, `0–100` `transport_qos`) with matching verified model specs (`measures_inference: false`, zero API keys). |
-| **Stdio MCP server (`wirepulse mcp`)** | Zero-dependency JSON-RPC 2.0 server (`64 KiB` line cap, 7 tools) exposing read-only offline tools (`speed_routes`, `speed_history`, `speed_doctor`, `models_list`) by default and fail-closed opt-in network tools (`endpoint_probe`, `models_verify`, `models_refresh`) behind `--allow-probes` and `--allow-refresh`. |
+| **Stdio MCP server (`wirepulse mcp`)** | Zero-dependency JSON-RPC 2.0 server (`64 KiB` line cap, 8 tools) exposing 5 read-only offline tools (`speed_routes`, `speed_history`, `speed_stats`, `speed_doctor`, `models_list`) by default and 3 fail-closed opt-in network tools (`endpoint_probe`, `models_verify`, `models_refresh`) behind `--allow-probes` and `--allow-refresh`, with operator `--privacy` enforced as a floor across tools. |
 
 See [Model Verification & Agents](guides/models-and-agents.md), [Stdio MCP Guide](guides/mcp.md), and the [Rust SDK Guide](guides/sdk.md).
 
@@ -64,8 +64,10 @@ See [Model Verification & Agents](guides/models-and-agents.md), [Stdio MCP Guide
 | --- | --- |
 | **Zero surprise transfers** | Startup, `routes`, `history`, `config show`, `support-summary`, `--dry-run`, and `--doctor --offline` send zero network packets. |
 | **Explicit payload budgets** | Choose `25/10`, `50/20`, or `100/25` MB presets before starting a test. Cancel immediately with `Esc` or `Ctrl-C`. |
-| **Multi-route testing** | Direct Cloudflare plus six regional routes (`hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) pairing Hetzner download hosts with nearby LibreSpeed upload hosts (15 MB upload cap, 64 KiB reply cap). |
-| **Latency under load** | Press **L** or pass `--loaded-latency` on direct Cloudflare to measure bufferbloat with up to 10 zero-byte probes per transfer direction. |
+| **Multi-route testing & opt-in ranking** | Direct Cloudflare plus six regional routes (`hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) pairing Hetzner download hosts with nearby LibreSpeed upload hosts (15 MB upload cap, 64 KiB reply cap), plus opt-in `routes --probe` (`RouteLatencyGrant`, 4 tiny 0/1-byte probes per route sorted fastest first). |
+| **Latency under load, RPM & bufferbloat** | Press **L** or pass `--loaded-latency` on direct Cloudflare to measure bufferbloat (`A+`–`F` Waveform grade and Apple `networkQuality`-style working RPM) with up to 10 zero-byte probes per transfer direction. |
+| **Directional & bounded watch runs** | Pass `--download-only` or `--upload-only` to skip the opposite transfer phase, or `--watch <10..=3600> --iterations <1..=100>` for bounded repeat soak runs with interruptible sleep and aggregate summaries. |
+| **Offline history statistics** | Run `wirepulse history stats` (or MCP `speed_stats`) for offline `min`, `p50`, `p95`, `max`, `mean`, `stddev`, and per-route medians redacted under `--privacy`. |
 | **Edge transport probes** | Run `wirepulse probe` or press **N** to split DNS, TCP, TLS, HTTP header, warm keep-alive median, jitter, p95/p99, loss, and `0–100` transport QoS with SSRF IP pinning and zero API keys. |
 | **Personal baselines & insights** | Compare any run against 3–20 earlier runs sharing identical hosts and payload budgets (`vs med`), without mixing unrelated routes. |
 | **Manual-save SQLite history** | Automatic saving is off by default. Press **W** then **Enter** to save one run, use `--save` for automatic writes, or `--no-save` to block all writes. Deletions scrub pages with `PRAGMA secure_delete = ON` and `VACUUM`. See [Privacy & Storage](guides/privacy-and-storage.md). |
@@ -101,21 +103,21 @@ All measurement, storage, core SDK, and dashboard logic enforces `#![forbid(unsa
 
 ## Verified Footprint
 
-Measured locally on macOS `arm64` (release build with full OpenTUI dashboard linked statically, bundled SQLite, TLS, model verification, and stdio MCP server, `opt-level = "s"`, `lto = "fat"`, `strip = "symbols"`, `0` embedded host-path strings): **5,916,592 bytes** on disk (`__text = 4,286,556 bytes`, down `14.7%` from `6,932,320 bytes` in `v1.0.0`) and **9,142,272 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
+Measured locally on macOS `arm64` (release build with full OpenTUI dashboard linked statically, bundled SQLite, TLS, model verification, RPM/bufferbloat grading, directional runs, history stats, route latency probing, bounded watch, and stdio MCP server, `opt-level = "s"`, `lto = "fat"`, `strip = "symbols"`, `0` embedded host-path strings): **5,966,176 bytes** on disk (`__text = 4,345,444 bytes`, down `13.9%` from `6,932,320 bytes` in `v1.0.0`) and **9,306,112 bytes** peak child RSS across 44 invocations (11 cold process runs per command, temporary empty `HOME`, zero writes to disk).
 
 | Command (`--offline`) | Output bytes | Median wall time |
 | --- | ---: | ---: |
-| `version` | 145 | 10.20 ms |
-| `doctor` | 349 | 10.61 ms |
-| `config show --json` | 2,101 | 11.05 ms |
-| `routes --json` | 2,297 | 13.87 ms |
+| `version` | 145 | 12.62 ms |
+| `doctor` | 349 | 15.12 ms |
+| `config show --json` | 2,101 | 17.10 ms |
+| `routes --json` | 2,297 | 20.20 ms |
 
 ```mermaid
 xychart-beta
     title "WirePulse offline command latency (macOS arm64, median of 11 runs)"
     x-axis [version, doctor, config-show, routes]
-    y-axis "Median ms" 0 --> 18
-    bar [10.20, 10.61, 11.05, 13.87]
+    y-axis "Median ms" 0 --> 25
+    bar [12.62, 15.12, 17.10, 20.20]
 ```
 
 ---
@@ -124,21 +126,21 @@ xychart-beta
 
 See the complete [Installation Guide](guides/install.md) for platform checksums, macOS notarization details, Windows PowerShell setup, shell completions, manual page installation, and uninstall steps.
 
-### Supported Prebuilt Binaries (`v1.3.0`)
+### Supported Prebuilt Binaries (`v1.4.0`)
 
 Every release ships standalone binaries (full interactive TUI included) alongside `SHA256SUMS.txt`:
 
 | Platform | Target triple | Archive |
 | --- | --- | --- |
-| macOS Universal (Apple Silicon + Intel) | `universal-apple-darwin` | `WirePulse-v1.3.0-macos-universal.dmg` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `wirepulse-v1.3.0-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `wirepulse-v1.3.0-x86_64-apple-darwin.tar.gz` |
-| Linux `x86_64` (static, zero glibc deps) | `x86_64-unknown-linux-musl` | `wirepulse-v1.3.0-x86_64-unknown-linux-musl.tar.gz` |
-| Linux `aarch64` (static, zero glibc deps) | `aarch64-unknown-linux-musl` | `wirepulse-v1.3.0-aarch64-unknown-linux-musl.tar.gz` |
-| Linux `x86_64` (glibc) | `x86_64-unknown-linux-gnu` | `wirepulse-v1.3.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux `aarch64` (glibc) | `aarch64-unknown-linux-gnu` | `wirepulse-v1.3.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows `x86_64` (unsigned interim `.zip`; verify `SHA256SUMS.txt`) | `x86_64-pc-windows-gnu` | `wirepulse-v1.3.0-x86_64-pc-windows-gnu.zip` |
-| FreeBSD `x86_64` | `x86_64-unknown-freebsd` | `wirepulse-v1.3.0-x86_64-unknown-freebsd.tar.gz` |
+| macOS Universal (Apple Silicon + Intel) | `universal-apple-darwin` | `WirePulse-v1.4.0-macos-universal.dmg` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `wirepulse-v1.4.0-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `wirepulse-v1.4.0-x86_64-apple-darwin.tar.gz` |
+| Linux `x86_64` (static, zero glibc deps) | `x86_64-unknown-linux-musl` | `wirepulse-v1.4.0-x86_64-unknown-linux-musl.tar.gz` |
+| Linux `aarch64` (static, zero glibc deps) | `aarch64-unknown-linux-musl` | `wirepulse-v1.4.0-aarch64-unknown-linux-musl.tar.gz` |
+| Linux `x86_64` (glibc) | `x86_64-unknown-linux-gnu` | `wirepulse-v1.4.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux `aarch64` (glibc) | `aarch64-unknown-linux-gnu` | `wirepulse-v1.4.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows `x86_64` (unsigned interim `.zip`; verify `SHA256SUMS.txt`) | `x86_64-pc-windows-gnu` | `wirepulse-v1.4.0-x86_64-pc-windows-gnu.zip` |
+| FreeBSD `x86_64` | `x86_64-unknown-freebsd` | `wirepulse-v1.4.0-x86_64-unknown-freebsd.tar.gz` |
 
 ### Installers & Package Managers
 
@@ -150,7 +152,7 @@ brew install tempextAI/tap/wirepulse
 cargo binstall wirepulse
 
 # macOS / Linux / FreeBSD — checksum-verified curl installer
-curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.3.0/packaging/install.sh
+curl -fsSLO https://raw.githubusercontent.com/tempextAI/wirepulse/v1.4.0/packaging/install.sh
 sh install.sh
 ```
 
@@ -160,7 +162,7 @@ scoop bucket add tempext https://github.com/tempextAI/scoop-bucket
 scoop install tempext/wirepulse
 
 # Windows — checksum-verified PowerShell installer
-Invoke-WebRequest https://raw.githubusercontent.com/tempextAI/wirepulse/v1.3.0/packaging/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/tempextAI/wirepulse/v1.4.0/packaging/install.ps1 -OutFile install.ps1
 pwsh -File install.ps1
 ```
 
@@ -174,7 +176,7 @@ cargo install wirepulse --locked --no-default-features
 
 # Full interactive TUI linked against verified prebuilt opentui-term-abi C staticlib
 # See guides/opentui-abi.md for checksum verification and per-target archives
-OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.3.0-<target> cargo install wirepulse --locked
+OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi-v1.4.0-<target> cargo install wirepulse --locked
 ```
 
 ---
@@ -186,9 +188,12 @@ Start with offline previews that transfer zero data and write zero files:
 ```sh
 wirepulse --doctor --offline
 wirepulse routes --offline
+wirepulse routes --probe --dry-run --offline
 wirepulse config show --offline
 wirepulse run --offline --dry-run --size 50 --route hil --ipv4
 wirepulse run --offline --dry-run --size 50 --loaded-latency
+wirepulse run --offline --dry-run --download-only --watch 30 --iterations 3
+wirepulse --offline history stats --json
 wirepulse --offline --no-save
 ```
 
@@ -297,7 +302,7 @@ RUSTDOCFLAGS="-D warnings" OPENTUI_TERM_ABI_DIR=/path/to/opentui-term-abi cargo 
 cargo deny --offline check
 ```
 
-Verified locally on macOS `arm64`: **189 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard` (including runnable `wirepulse-core` doctests), **137 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, `0` leaked strings in release binary and C-ABI static library, and clean `cargo deny` across all locked `crates.io` crates.
+Verified locally on macOS `arm64`: **196 workspace tests passed (0 failed)** across `wirepulse`, `wirepulse-core`, `wirepulse-engine`, and `wirepulse-dashboard` (including runnable `wirepulse-core` doctests), **144 headless tests passed (0 failed)** under `--no-default-features`, zero Clippy or rustdoc warnings, `0` leaked strings in release binary and C-ABI static library, and clean `cargo deny` across all locked `crates.io` crates.
 
 ---
 

@@ -5,9 +5,19 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-26
+
+### Added
+
+- **RPM responsiveness and Waveform bufferbloat grading (`wirepulse-core`, `Insights`):** Added `BufferbloatGrade` (`A+` through `F`, failing closed on non-finite deltas), `ResponsivenessRating` (`High`, `Medium`, `Low`), `Responsiveness`, and `compute_responsiveness(idle_rtt_ms, loaded_down_ms, loaded_up_ms)` with zero lossy float-to-integer casts. Surfaced `responsiveness` in `Insights` JSON, `history --json`, `--watch --json`, and pretty CLI/dashboard `Insights`.
+- **Directional transfer runs (`--download-only`, `--upload-only`):** Added `TransferDirection` (`Both`, `DownloadOnly`, `UploadOnly`) and `Grant::with_direction(...)` to skip the opposite transfer phase, SLA conflict validation (`--min-up` blocked on `--download-only`, `--min-down` blocked on `--upload-only`), and directional SQLite diagnostics validation (including upload-only fallback diagnostics).
+- **Offline history statistics and MCP `speed_stats`:** Added `wirepulse history [N] stats [--limit N]` (`--json`, `--csv`, ASCII-aware text, `--privacy` route omission) computing `min`, `p50`, `p95`, `max`, `mean`, `stddev`, and per-route medians, plus the 8th stdio MCP tool `speed_stats` (`1..=5000` row cap, strict argument validation, and operator `--privacy` enforced as an unbreakable floor across all MCP tools).
+- **Opt-in multi-route latency probe (`wirepulse routes --probe`):** Added single-use `RouteLatencyGrant` (`1..=7` routes, `1..=30_000` ms deadline) and `wirepulse_engine::probe_route_latency` sending 4 tiny probes per route (`1` warmup + `3` scored; `0` bytes Cloudflare, `1` byte HTTP 206 regional) sorted fastest first, with optional `--route <ID>`, offline `--dry-run` preview (`28` requests / `24` payload bytes across 7 routes), and exit `3` denial under `--offline`.
+- **Bounded scheduled soak runs (`--watch`, `--iterations`):** Added `--watch <10..=3600>` and `--iterations <1..=100>` (default `3`, never infinite) with interruptible sleep, `cancelled` NDJSON events on interruption, single CSV header across iterations, and aggregate watch summaries in JSON, NDJSON, and text outputs.
+
 ## [1.3.0] - 2026-12-25
 
-Includes the v1.1 (`a89e7d0..3b28910`) and v1.2 (`5865f81..bd77e97`) source milestones plus Wave 3 agent model verification, on-demand `models.dev` refresh, stdio MCP server, Rust SDK expansion, footprint optimization, and all-mode documentation media.
+Includes the v1.1 (`a89e7d0..3b28910`) and v1.2 (`5865f81..bd77e97`) source milestones plus agent model verification, on-demand `models.dev` refresh, stdio MCP server, Rust SDK expansion, footprint optimization, and all-mode documentation media.
 
 ### Added
 

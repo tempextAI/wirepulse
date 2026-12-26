@@ -27,7 +27,8 @@ Protocol versions supported: `2025-11-25` (default), `2025-06-18`, `2025-03-26`,
 | Tool | Network | Opt-in flag | Key parameters |
 | --- | --- | --- | --- |
 | `speed_routes` | No | None | `size_mb` (`25`, `50`, `100`), `privacy` |
-| `speed_history` | No | None | `limit` (`1..=200`), `route`, `since`, `until`, `privacy` (default `true`) |
+| `speed_history` | No | None | `limit` (`1..=200`), `route`, `since`, `until`, `privacy` (default `true`; cannot override operator `--privacy`) |
+| `speed_stats` | No | None | `limit` (`1..=5000`, default `5000`), `route`, `since`, `until`, `privacy` (default `true`; cannot override operator `--privacy`) |
 | `speed_doctor` | No | None | `agent_env`, `dual_stack`, `privacy` |
 | `models_list` | No | None | `provider`, `query`, `min_context`, `max_input_cost`, `reasoning`, `tools`, `structured`, `open_weights`, `limit` |
 | `models_refresh` | Yes | `--allow-refresh` | `dry_run` (`true` works offline without opt-in) |

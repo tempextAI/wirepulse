@@ -251,6 +251,64 @@ const BASE_REPLY_BYTES: u64 = 64 * 1024;
 // The engine counts generated upload blocks, not bytes on the wire.
 const UPLOAD_BLOCK_BYTES: u64 = 16 * 1024;
 
+fn valid_upload_only_prior(d: &Diagnostics, up_mb: f64) -> bool {
+    if d.prior_download_bytes != 0 {
+        return false;
+    }
+    if !d.retry {
+        return true;
+    }
+    if up_mb == 10.0 {
+        d.prior_upload_bytes <= 10 * MB
+            && (d.prior_upload_bytes == 10 * MB
+                || d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
+    } else if up_mb == 15.0 {
+        d.prior_upload_bytes <= 25 * MB
+            && (d.prior_upload_bytes == 20 * MB
+                || d.prior_upload_bytes == 25 * MB
+                || d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
+    } else {
+        false
+    }
+}
+
+fn valid_prior_bytes(d: &Diagnostics, down_mb: f64, up_mb: f64) -> bool {
+    let down_only = down_mb > 0.0 && up_mb == 0.0;
+    let up_only = down_mb == 0.0 && up_mb > 0.0;
+    if !down_only && !up_only && !(down_mb > 0.0 && up_mb > 0.0) {
+        return false;
+    }
+    if (!d.retry && (d.prior_download_bytes != 0 || d.prior_upload_bytes != 0))
+        || (d.retry && d.loaded.is_some())
+    {
+        return false;
+    }
+    if down_only {
+        // Download-only never runs upload and only records downloaded bytes after 200 OK.
+        return d.prior_download_bytes == 0 && d.prior_upload_bytes == 0;
+    }
+    if up_only {
+        return valid_upload_only_prior(d, up_mb);
+    }
+    let Some(size) = [25_u32, 50, 100]
+        .into_iter()
+        .find(|&mb| f64::from(mb) == down_mb)
+    else {
+        return false;
+    };
+    let Ok((_, primary_up)) = Route::Cloudflare.payload(size) else {
+        return false;
+    };
+    let primary_down_bytes = u64::from(size) * MB;
+    let primary_up_bytes = u64::from(primary_up) * MB;
+    // Only a complete primary download can precede an upload refusal.
+    (d.prior_download_bytes == 0 || d.prior_download_bytes == primary_down_bytes)
+        && d.prior_upload_bytes <= primary_up_bytes
+        && (d.prior_upload_bytes == primary_up_bytes
+            || d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
+        && (d.prior_upload_bytes == 0 || d.prior_download_bytes > 0)
+}
+
 // Borrow the SQLite value so an oversized import never becomes an owned JSON string.
 // A bad optional value must not hide the rest of the measurement.
 fn read_diagnostics(
@@ -267,19 +325,7 @@ fn read_diagnostics(
         return None;
     }
     let d: Diagnostics = serde_json::from_slice(bytes).ok()?;
-    let size = [25, 50, 100]
-        .into_iter()
-        .find(|&mb| f64::from(mb) == down_mb)?;
-    let (_, primary_up) = Route::Cloudflare.payload(size).ok()?;
-    // Only a complete primary download can precede an upload refusal.
-    if (d.prior_download_bytes != 0 && d.prior_download_bytes != u64::from(size) * MB)
-        || d.prior_upload_bytes > u64::from(primary_up) * MB
-        || (d.prior_upload_bytes != u64::from(primary_up) * MB
-            && !d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
-        || (!d.retry && (d.prior_download_bytes != 0 || d.prior_upload_bytes != 0))
-        || (d.retry && d.loaded.is_some())
-        || (d.prior_upload_bytes > 0 && d.prior_download_bytes == 0)
-    {
+    if !valid_prior_bytes(&d, down_mb, up_mb) {
         return None;
     }
     // A redacted row can omit its host. Accept numeric data only if a route could
@@ -295,8 +341,8 @@ fn read_diagnostics(
     };
     let valid_route = Route::ALL
         .into_iter()
-        .any(|route| route_accepts_diagnostics(route, host, size, up_mb, &d));
-    (valid_route && valid_timings(&d) && valid_utc_fields(&d)).then_some(d)
+        .any(|route| route_accepts_diagnostics(route, host, down_mb, up_mb, &d));
+    (valid_route && valid_timings(&d, down_mb, up_mb) && valid_utc_fields(&d)).then_some(d)
 }
 
 fn valid_utc_timestamp(s: &str) -> bool {
@@ -334,7 +380,7 @@ fn raw_proxied_flag(row: &rusqlite::Row<'_>, index: usize) -> bool {
 fn route_accepts_diagnostics(
     route: Route,
     host: &str,
-    size: u32,
+    down_mb: f64,
     up_mb: f64,
     d: &Diagnostics,
 ) -> bool {
@@ -352,25 +398,38 @@ fn route_accepts_diagnostics(
             return false;
         }
     };
-    let Ok((_, up)) = route.payload(size) else {
+    let matching_up = [25_u32, 50, 100].into_iter().find_map(|s| {
+        let (d_mb, u_mb) = route.payload(s).ok()?;
+        if (f64::from(d_mb) == down_mb && f64::from(u_mb) == up_mb)
+            || (down_mb == 0.0 && f64::from(u_mb) == up_mb)
+        {
+            Some(u64::from(u_mb))
+        } else if f64::from(d_mb) == down_mb && up_mb == 0.0 {
+            Some(0)
+        } else {
+            None
+        }
+    });
+    let Some(up) = matching_up else {
         return false;
     };
-    let reply_budget = BASE_REPLY_BYTES
-        + if legacy_echo {
-            2 * u64::from(up) * MB
-        } else {
-            0
-        };
-    up_mb == f64::from(up)
-        && d.echo_bytes <= reply_budget
+    let reply_budget = if up == 0 {
+        0
+    } else {
+        BASE_REPLY_BYTES + if legacy_echo { 2 * up * MB } else { 0 }
+    };
+    d.echo_bytes <= reply_budget
         && (!d.retry || route == Route::Nuremberg)
         && (d.loaded.is_none() || cloudflare)
 }
 
-fn valid_timings(d: &Diagnostics) -> bool {
+fn valid_timings(d: &Diagnostics, down_mb: f64, up_mb: f64) -> bool {
     let valid_ms = |ms: f64| (0.0..=120_000.0).contains(&ms);
     // One probe warms the connection. A median needs at least three scored samples.
-    let valid_loaded = |ms: Option<f64>, count: u32, duration: f64| {
+    let valid_loaded = |ms: Option<f64>, count: u32, duration: f64, active: bool| {
+        if !active {
+            return ms.is_none() && count == 0;
+        }
         // Every scored request follows a 50 ms gap. For 2k samples the
         // middle pair sums to twice the median and the k-1 above them
         // are at least that median. For 2k+1 the upper k+1 suffice.
@@ -380,13 +439,30 @@ fn valid_timings(d: &Diagnostics) -> bool {
             && f64::from(count) * 50.0 + f64::from(count / 2 + 1) * ms.unwrap_or_default()
                 <= duration
     };
-    d.download_ms > 0.0
-        && valid_ms(d.download_ms)
-        && d.upload_ms > 0.0
-        && valid_ms(d.upload_ms)
+    let down_ok = if down_mb > 0.0 {
+        d.download_ms > 0.0 && valid_ms(d.download_ms)
+    } else {
+        d.download_ms == 0.0
+    };
+    let up_ok = if up_mb > 0.0 {
+        d.upload_ms > 0.0 && valid_ms(d.upload_ms)
+    } else {
+        d.upload_ms == 0.0
+    };
+    down_ok
+        && up_ok
         && d.loaded.as_ref().is_none_or(|loaded| {
-            valid_loaded(loaded.download_ms, loaded.download_samples, d.download_ms)
-                && valid_loaded(loaded.upload_ms, loaded.upload_samples, d.upload_ms)
+            valid_loaded(
+                loaded.download_ms,
+                loaded.download_samples,
+                d.download_ms,
+                down_mb > 0.0,
+            ) && valid_loaded(
+                loaded.upload_ms,
+                loaded.upload_samples,
+                d.upload_ms,
+                up_mb > 0.0,
+            )
         })
 }
 

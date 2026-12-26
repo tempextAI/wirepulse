@@ -222,10 +222,13 @@ fn check_transport_and_doctor(
         && !is_mcp
         && !is_one_shot
         && !allowed_none
-        && !matches!(args.command, Some(Action::Run | Action::Config { .. }))
+        && !matches!(
+            args.command,
+            Some(Action::Run | Action::Routes { .. } | Action::Config { .. })
+        )
     {
         return Err(
-            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, probe, models, mcp, doctor and config"
+            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, routes, probe, models, mcp, doctor and config"
                 .into(),
         );
     }
@@ -273,7 +276,10 @@ fn check_route_and_sla(
             || !matches!(
                 args.command,
                 None | Some(
-                    Action::Run | Action::Routes | Action::History { .. } | Action::Config { .. }
+                    Action::Run
+                        | Action::Routes { .. }
+                        | Action::History { .. }
+                        | Action::Config { .. }
                 )
             )
         {
@@ -288,8 +294,24 @@ fn check_measurement(args: &Options) -> Result<()> {
     if args.ipv4 && args.ipv6 {
         return Err("Choose --ipv4 or --ipv6, not both".into());
     }
+    if args.download_only && args.upload_only {
+        return Err("Choose --download-only or --upload-only, not both".into());
+    }
+    if args.download_only && args.sla.min_up.is_some() {
+        return Err("--min-up cannot be used with --download-only".into());
+    }
+    if args.upload_only && args.sla.min_down.is_some() {
+        return Err("--min-down cannot be used with --upload-only".into());
+    }
     let is_history = args.history.is_some()
         || matches!(args.command, Some(Action::History { action: None, .. }));
+    let is_stats = matches!(
+        args.command,
+        Some(Action::History {
+            action: Some(HistoryAction::Stats { .. }),
+            ..
+        })
+    );
     let is_prune = matches!(
         args.command,
         Some(Action::History {
@@ -297,6 +319,22 @@ fn check_measurement(args: &Options) -> Result<()> {
             ..
         })
     );
+    if let Some(Action::History {
+        limit: Some(_),
+        action: Some(HistoryAction::Prune { .. }),
+    }) = args.command.as_ref()
+    {
+        return Err("Do not pass a row limit to history prune".into());
+    }
+    if let Some(Action::History {
+        limit: Some(_),
+        action: Some(HistoryAction::Stats { limit: Some(_) }),
+    }) = args.command.as_ref()
+    {
+        return Err(
+            "Specify either `history <N> stats` or `history stats --limit <N>`, not both".into(),
+        );
+    }
     let format = args.output.chosen();
     let is_doctor = args.doctor || matches!(args.command, Some(Action::Doctor));
     let is_probe = matches!(args.command, Some(Action::Probe { .. }));
@@ -306,20 +344,35 @@ fn check_measurement(args: &Options) -> Result<()> {
         Some(Action::Models(ref cmd)) if matches!(cmd.action, Some(crate::options::ModelsAction::Verify(_)))
     );
     let is_mcp = matches!(args.command, Some(Action::Mcp(_)));
-    let is_one_shot = args.cli
-        || matches!(args.command, Some(Action::Run))
-        || (args.command.is_none()
-            && args.history.is_none()
-            && !args.doctor
-            && format.is_some_and(|f| f != Format::Tui));
+    let is_one_shot = !args.man
+        && (args.cli
+            || matches!(args.command, Some(Action::Run))
+            || (args.command.is_none()
+                && args.history.is_none()
+                && !args.doctor
+                && (args.dry_run || format.is_some_and(|f| f != Format::Tui))));
+    if args.iterations.is_some() && args.watch.is_none() {
+        return Err("Use --iterations together with --watch".into());
+    }
+    if args.watch.is_some() && !is_one_shot {
+        return Err("--watch applies only to one-shot speed tests (`run` or `--cli`)".into());
+    }
+    if (args.download_only || args.upload_only) && !is_one_shot {
+        return Err(
+            "--download-only and --upload-only apply only to one-shot speed tests (`run` or `--cli`)"
+                .into(),
+        );
+    }
     check_transport_and_doctor(args, is_doctor, is_probe, is_models, is_mcp, is_one_shot)?;
     if args.stream && ((!is_one_shot && !is_probe) || format != Some(Format::Ndjson)) {
         return Err("--stream requires --ndjson on a one-shot run or probe".into());
     }
-    if (args.since.is_some() || args.until.is_some() || args.offset > 0 || args.csv_full)
-        && !is_history
+    if (args.since.is_some() || args.until.is_some() || args.offset > 0) && !is_history && !is_stats
     {
-        return Err("--since, --until, --offset and --csv-full apply only to history".into());
+        return Err("--since, --until and --offset apply only to history".into());
+    }
+    if args.csv_full && !is_history {
+        return Err("--csv-full applies only to history list".into());
     }
     if args.csv_full && format != Some(Format::Csv) {
         return Err("--csv-full requires --csv".into());
@@ -505,14 +558,11 @@ fn prune_history(args: &Options, settings: &Settings, before: &str) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
-async fn run_cli_measurement(
+async fn run_single_measurement(
     args: &Options,
     settings: &Settings,
     format: Option<Format>,
-) -> Result<ExitCode> {
-    if args.offline {
-        return denied(args, "Offline mode forbids network tests");
-    }
+) -> Result<std::result::Result<(Run, String), u8>> {
     let run_id = new_run_id();
     let started = Instant::now();
     let grant = Grant::for_route(
@@ -523,6 +573,7 @@ async fn run_cli_measurement(
         settings.route,
     )?
     .with_ip_family(settings.ip_family)
+    .with_direction(args.direction())
     .with_transport(settings.transport.clone());
     let grant = if settings.loaded_latency {
         grant.with_loaded_latency()?
@@ -553,7 +604,7 @@ async fn run_cli_measurement(
             if args.stream {
                 report::stream_cancelled(code, &run_id, started.elapsed().as_secs_f64() * 1000.0)?;
             }
-            return Ok(ExitCode::from(code));
+            return Ok(Err(code));
         }
     };
     let mut run = Run::now(result);
@@ -563,19 +614,172 @@ async fn run_cli_measurement(
     if settings.save == SaveMode::Automatic {
         run.id = History::open(&settings.path)?.save(&run)?;
     }
-    let passed = report::result(
-        &run,
-        settings,
-        format.unwrap_or_default(),
-        &args.sla,
-        args.stream,
-        args.stream.then_some(run_id.as_str()),
-    )?;
-    Ok(if passed {
+    Ok(Ok((run, run_id)))
+}
+
+async fn run_cli_measurement(
+    args: &Options,
+    settings: &Settings,
+    format: Option<Format>,
+) -> Result<ExitCode> {
+    if args.offline {
+        return denied(args, "Offline mode forbids network tests");
+    }
+    let Some(interval_secs) = args.watch else {
+        let (run, run_id) = match run_single_measurement(args, settings, format).await? {
+            Ok(pair) => pair,
+            Err(code) => return Ok(ExitCode::from(code)),
+        };
+        let passed = report::result(
+            &run,
+            settings,
+            format.unwrap_or_default(),
+            &args.sla,
+            args.stream,
+            args.stream.then_some(run_id.as_str()),
+        )?;
+        return Ok(if passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    };
+
+    let iterations = args.iterations.unwrap_or(3);
+    let chosen_fmt = format.unwrap_or_default();
+    let mut runs = Vec::with_capacity(usize::from(iterations));
+    let mut all_passed = true;
+    for iter in 1..=iterations {
+        let (run, run_id) = match run_single_measurement(args, settings, format).await? {
+            Ok(pair) => pair,
+            Err(code) => return Ok(ExitCode::from(code)),
+        };
+        let passed = if chosen_fmt == Format::Json {
+            !args.sla.any() || args.sla.evaluate(Some(&run)).passed
+        } else {
+            report::result_with_header(
+                &run,
+                settings,
+                chosen_fmt,
+                &args.sla,
+                args.stream,
+                args.stream.then_some(run_id.as_str()),
+                iter == 1,
+            )?
+        };
+        all_passed &= passed;
+        runs.push(run);
+        if iter < iterations {
+            let sleep_started = Instant::now();
+            let sleep = tokio::time::sleep(Duration::from_secs(interval_secs));
+            tokio::select! {
+                () = sleep => {}
+                stop = wait_interrupt() => {
+                    let code = stop?;
+                    if args.stream {
+                        report::stream_cancelled(
+                            code,
+                            &run_id,
+                            sleep_started.elapsed().as_secs_f64() * 1000.0,
+                        )?;
+                    }
+                    return Ok(ExitCode::from(code));
+                }
+            }
+        }
+    }
+    match chosen_fmt {
+        Format::Json => {
+            report::watch_summary_json(
+                settings,
+                interval_secs,
+                iterations,
+                &runs,
+                &args.sla,
+                all_passed,
+            )?;
+        }
+        Format::Ndjson => {
+            report::stream_watch_summary(settings, interval_secs, iterations, &runs, all_passed)?;
+        }
+        Format::Pretty | Format::Simple | Format::Tui if runs.len() > 1 => {
+            report::watch_summary_text(settings, &runs)?;
+        }
+        _ => {}
+    }
+    Ok(if all_passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn history_filter(args: &Options) -> Filter {
+    Filter {
+        since: args.since.clone(),
+        until: args.until.clone(),
+        route: args.route,
+        offset: args.offset,
+    }
+}
+
+fn run_history_cmd(
+    args: &Options,
+    settings: &Settings,
+    format: Option<Format>,
+    limit: Option<usize>,
+    action: Option<&HistoryAction>,
+) -> Result<ExitCode> {
+    match action {
+        Some(HistoryAction::Prune { before }) => prune_history(args, settings, before),
+        Some(HistoryAction::Stats { limit: stats_limit }) => {
+            let filter = history_filter(args);
+            report::history_stats(
+                settings,
+                stats_limit.or(limit).unwrap_or(0),
+                format.unwrap_or_default(),
+                &filter,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            let filter = history_filter(args);
+            let passed = report::history(
+                settings,
+                limit.unwrap_or(20),
+                format.unwrap_or_default(),
+                &filter,
+                args.csv_full,
+                &args.sla,
+            )?;
+            Ok(if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+    }
+}
+
+#[cfg(feature = "tui")]
+async fn launch_dashboard(args: &Options, settings: Settings) -> Result<ExitCode> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("Use a terminal for the dashboard, --cli for a test, or --help".into());
+    }
+    let feed_targets = match &args.targets_json {
+        Some(path) => probe::load_targets_json(path, wirepulse_core::ProbePolicy::default())?,
+        None => Vec::new(),
+    };
+    ui::run(settings, feed_targets, args.harness).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(feature = "tui"))]
+async fn launch_dashboard(_args: &Options, _settings: Settings) -> Result<ExitCode> {
+    Err(
+        "This headless build omits the interactive dashboard (`--no-default-features`). Use `run`, `--cli`, `history`, or download a prebuilt binary."
+            .into(),
+    )
 }
 
 async fn local(args: &Options) -> Result<ExitCode> {
@@ -621,81 +825,36 @@ async fn local(args: &Options) -> Result<ExitCode> {
         return mcp::run(args, &settings, cmd).await;
     }
     let settings = Settings::load(args)?;
-    if matches!(
-        args.command,
+    match args.command.as_ref() {
         Some(Action::Config {
-            action: ConfigAction::Show
-        })
-    ) {
-        report::config_show(&settings, format.unwrap_or_default())?;
-    } else if matches!(args.command, Some(Action::Routes)) {
-        routes::list(&settings, args.output.structured())?;
-    } else if matches!(args.command, Some(Action::Init)) {
-        let initialize = !args.dry_run && !args.no_save;
-        if initialize {
-            History::open(&settings.path)?;
+            action: ConfigAction::Show,
+        }) => report::config_show(&settings, format.unwrap_or_default())?,
+        Some(Action::Routes { probe: true }) => return routes::probe_all(args, &settings).await,
+        Some(Action::Routes { probe: false }) => {
+            routes::list(&settings, args.output.structured())?;
         }
-        json_line(&json!({"ok":true,"created_or_opened":initialize}))?;
-    } else if let Some(Action::History {
-        action: Some(HistoryAction::Prune { before }),
-        ..
-    }) = args.command.as_ref()
-    {
-        return prune_history(args, &settings, before);
-    } else if let Some(limit) = args.history.or(match args.command {
-        Some(Action::History {
-            limit,
-            action: None,
-        }) => Some(limit),
-        _ => None,
-    }) {
-        let filter = Filter {
-            since: args.since.clone(),
-            until: args.until.clone(),
-            route: args.route,
-            offset: args.offset,
-        };
-        let passed = report::history(
-            &settings,
-            limit,
-            format.unwrap_or_default(),
-            &filter,
-            args.csv_full,
-            &args.sla,
-        )?;
-        return Ok(if passed {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
-    } else if args.dry_run {
-        report::preview(&settings)?;
-    } else if args.cli
-        || format.is_some_and(|f| f != Format::Tui)
-        || matches!(args.command, Some(Action::Run))
-    {
-        return run_cli_measurement(args, &settings, format).await;
-    } else {
-        #[cfg(feature = "tui")]
-        {
-            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-                return Err("Use a terminal for the dashboard, --cli for a test, or --help".into());
+        Some(Action::Init) => {
+            let initialize = !args.dry_run && !args.no_save;
+            if initialize {
+                History::open(&settings.path)?;
             }
-            let feed_targets = match &args.targets_json {
-                Some(path) => {
-                    probe::load_targets_json(path, wirepulse_core::ProbePolicy::default())?
-                }
-                None => Vec::new(),
-            };
-            ui::run(settings, feed_targets, args.harness).await?;
+            json_line(&json!({"ok":true,"created_or_opened":initialize}))?;
         }
-        #[cfg(not(feature = "tui"))]
-        {
-            return Err(
-                "This headless build omits the interactive dashboard (`--no-default-features`). Use `run`, `--cli`, `history`, or download a prebuilt binary."
-                    .into(),
-            );
+        Some(Action::History { limit, action }) => {
+            return run_history_cmd(args, &settings, format, *limit, action.as_ref());
         }
+        _ if args.history.is_some() => {
+            return run_history_cmd(args, &settings, format, args.history, None);
+        }
+        _ if args.dry_run => {
+            let watch = args.watch.map(|secs| (secs, args.iterations.unwrap_or(3)));
+            report::preview(&settings, args.direction(), watch)?;
+        }
+        Some(Action::Run) => return run_cli_measurement(args, &settings, format).await,
+        _ if args.cli || format.is_some_and(|f| f != Format::Tui) => {
+            return run_cli_measurement(args, &settings, format).await;
+        }
+        _ => return launch_dashboard(args, settings).await,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -712,7 +871,7 @@ enum OneShot {
     Interrupted(u8),
 }
 
-async fn wait_interrupt() -> io::Result<u8> {
+pub(crate) async fn wait_interrupt() -> io::Result<u8> {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {

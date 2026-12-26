@@ -177,3 +177,57 @@ fn proxied_runs_are_excluded_from_direct_baselines() {
     let insufficient = vec![proxied, run(100.0), run(110.0)];
     assert!(baseline(&current.data, &insufficient).is_none());
 }
+
+#[test]
+fn history_stats_computes_percentiles_stddev_and_privacy_redaction() -> crate::Result<()> {
+    let mut r1 = run(100.0);
+    r1.tested_at = "2026-12-25 10:00".into();
+    r1.data.ping_ms = 10.0;
+    let mut r2 = run(200.0);
+    r2.tested_at = "2026-12-25 11:00".into();
+    r2.data.ping_ms = 20.0;
+    let mut r3 = run(300.0);
+    r3.tested_at = "2026-12-25 12:00".into();
+    r3.data.ping_ms = 30.0;
+    r3.data.profile.server = "speed.cloudflare.com".into();
+
+    // Newest first order matches SQLite history::read_filtered output.
+    let rows = vec![r3, r2, r1];
+    let stats = HistoryStats::compute(&rows, false);
+    assert_eq!(stats.count, 3);
+    assert_eq!(stats.first_at.as_deref(), Some("2026-12-25 10:00"));
+    assert_eq!(stats.last_at.as_deref(), Some("2026-12-25 12:00"));
+    let down = stats.download_mbps.ok_or("missing down stats")?;
+    assert_eq!(
+        (down.min, down.p50, down.max, down.mean),
+        (100.0, 200.0, 300.0, 200.0)
+    );
+    assert!(down.p95 >= 285.0 && down.p95 <= 300.0);
+    assert!(down.stddev > 81.0 && down.stddev < 82.0);
+    assert_eq!(stats.by_route.len(), 2);
+
+    let private = HistoryStats::compute(&rows, true);
+    assert!(private.by_route.is_empty());
+
+    // Chronological (oldest-first, as in --watch) order produces identical first_at/last_at.
+    let chronological: Vec<Run> = rows.iter().rev().cloned().collect();
+    let chrono_stats = HistoryStats::compute(&chronological, false);
+    assert_eq!(chrono_stats.first_at, stats.first_at);
+    assert_eq!(chrono_stats.last_at, stats.last_at);
+
+    // Per-route directional medians exclude skipped opposite phases (0 up_mb / 0 upload_mbps).
+    let mut down_only = run(250.0);
+    down_only.tested_at = "2026-12-25 13:00".into();
+    down_only.data.profile.server = "speed.cloudflare.com".into();
+    down_only.data.up_mb = 0.0;
+    down_only.data.upload_mbps = 0.0;
+    let mixed = vec![down_only, rows[0].clone()];
+    let mixed_stats = HistoryStats::compute(&mixed, false);
+    let cf = mixed_stats
+        .by_route
+        .iter()
+        .find(|r| r.route == "cloudflare")
+        .ok_or("missing cloudflare route")?;
+    assert_eq!(cf.median_upload_mbps, Some(rows[0].data.upload_mbps));
+    Ok(())
+}

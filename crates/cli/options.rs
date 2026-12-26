@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use wirepulse_core::{
     DEFAULT_PROBE_SAMPLES, IpFamily, MAX_CA_CERT_FILES, ProbePreset, ProxyMode, THEMES,
-    TransportConfig, validate_proxy_url,
+    TransferDirection, TransportConfig, validate_proxy_url,
 };
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
@@ -70,6 +70,18 @@ pub struct Options {
     /// Probe HTTP latency during transfers (Cloudflare only, no fallback).
     #[arg(long, global = true)]
     pub loaded_latency: bool,
+    /// Skip the upload transfer and measure latency plus download only.
+    #[arg(long, global = true, conflicts_with = "upload_only")]
+    pub download_only: bool,
+    /// Skip the download transfer and measure latency plus upload only.
+    #[arg(long, global = true, conflicts_with = "download_only")]
+    pub upload_only: bool,
+    /// Repeat one-shot tests at a fixed interval in seconds (10–3600; bounded by --iterations).
+    #[arg(long, global = true, value_name = "SECS", value_parser = clap::value_parser!(u64).range(10..=3600))]
+    pub watch: Option<u64>,
+    /// Number of iterations to run under --watch (1–100, default 3).
+    #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=100))]
+    pub iterations: Option<u16>,
     /// Permit alternate providers when the primary endpoint refuses the test.
     #[arg(long, global = true)]
     pub fallback: bool,
@@ -218,6 +230,12 @@ pub enum HistoryAction {
         #[arg(long, value_name = "TIMESTAMP")]
         before: String,
     },
+    /// Compute offline min, p50, p95, max, mean, stddev, and per-route statistics.
+    Stats {
+        /// Maximum matching rows to analyze (0 for all, default all).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -364,12 +382,15 @@ pub enum Action {
     Models(Box<ModelsCommand>),
     /// Run a stdio JSON-RPC 2.0 MCP server exposing offline speed/model tools and opt-in endpoint verification.
     Mcp(Box<McpCommand>),
-    /// List test routes using the local time zone. Never contacts a provider.
-    Routes,
+    /// List test routes using the local time zone, or rank routes with opt-in `--probe`.
+    Routes {
+        /// Opt in to tiny 0/1-byte latency probes across all 7 approved routes to rank fastest first.
+        #[arg(long)]
+        probe: bool,
+    },
     /// List or maintain saved tests, most recent first.
     History {
-        #[arg(default_value_t = 20)]
-        limit: usize,
+        limit: Option<usize>,
         #[command(subcommand)]
         action: Option<HistoryAction>,
     },
@@ -388,6 +409,18 @@ pub enum Action {
     Version,
     /// Generate shell completion scripts for bash, zsh, fish, powershell, or elvish.
     Completions { shell: clap_complete::Shell },
+}
+
+impl Options {
+    pub fn direction(&self) -> TransferDirection {
+        if self.download_only {
+            TransferDirection::DownloadOnly
+        } else if self.upload_only {
+            TransferDirection::UploadOnly
+        } else {
+            TransferDirection::Both
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
