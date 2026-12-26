@@ -6,12 +6,21 @@ This guide summarizes every published release and major `main` source milestone 
 
 | Build / Milestone | Date | Git ref | Distribution | Highlights |
 | --- | --- | --- | --- | --- |
-| **v1.3.0 (Latest published release)** | 2026-12-25 | `v1.3.0` | GitHub Release, Homebrew, Scoop | Agent `models list`/`refresh`/`verify`, `wirepulse mcp` stdio server (7 tools), `CatalogRefreshGrant` + `ModelFilter` SDK, `agent_model_probe` example, `-14.7%` binary footprint (`5.92 MB` macOS arm64), `0 Hz` idle TUI, `opentui-term-abi` 0.39.1 (26 C-ABI symbols), all-mode media & animated demo, SDK/MCP/privacy guides, 19 verified release assets |
+| **v1.4.0 (Latest published release)** | 2026-12-26 | `v1.4.0` | GitHub Release, Homebrew, Scoop | Apple `networkQuality`-style RPM responsiveness & Waveform bufferbloat grading (`A+`–`F`), directional `--download-only`/`--upload-only` runs, offline `history stats` + 8th MCP tool `speed_stats` with operator `--privacy` floor, opt-in `routes --probe` (`RouteLatencyGrant`), and bounded `--watch`/`--iterations` soak runs; 19 verified release assets |
+| **v1.3.0** | 2026-12-25 | `bb2f941` (`v1.3.0`) | GitHub Release, Homebrew, Scoop | Agent `models list`/`refresh`/`verify`, `wirepulse mcp` stdio server (7 tools), `CatalogRefreshGrant` + `ModelFilter` SDK, `agent_model_probe` example, `-14.7%` binary footprint (`5.92 MB` macOS arm64), `0 Hz` idle TUI, `opentui-term-abi` 0.39.1 (26 C-ABI symbols), all-mode media & animated demo, SDK/MCP/privacy guides, 19 verified release assets |
 | **v1.2 source milestone** | 2026-12-22 – 2026-12-24 | `5865f81`..`bd77e97` | Included in `v1.3.0` | `0–100` `transport_qos`, `p95`/`p99`/loss/reconnects (30 samples), opt-in `--hops`, `--targets-json`, read-only `--harness`, `N` Providers/Models TUI overlay, `budget_preview` example (`#1`), Themes guide, `--color` over `NO_COLOR` fix |
 | **v1.1 source milestone** | 2026-12-20 – 2026-12-21 | `a89e7d0`..`3b28910` | Included in `v1.3.0` | Credential-free `wirepulse probe` with DNS/TCP/TLS/HDR phase split, single-resolve SSRF pinning, `doctor --agent-env`/`--dual-stack`/`--loopback-port`, UTC `http_step` streaming, explicit `--proxy`/`--ca-cert` seam, CI/SLA guide |
 | **v1.0.0** | 2026-12-19 | `30d3c28` (`v1.0.0`) | GitHub Release, crates.io, Homebrew, Scoop | Interactive OpenTUI dashboard (`40×12` to widescreen braille), 8 WCAG AA themes, explicit `25/50/100` MB presets, Cloudflare + 6 regional routes, `--loaded-latency`, manual-save SQLite history, CI/SLA gates, 19 verified release assets |
 
-## v1.3.0 (`v1.3.0`, 2026-12-25 — Latest Published Release)
+## v1.4.0 (`v1.4.0`, 2026-12-26 — Latest Published Release)
+
+- **RPM responsiveness and Waveform bufferbloat grading:** Added `compute_responsiveness`, `BufferbloatGrade` (`A+`–`F`), and `ResponsivenessRating` (`High`/`Medium`/`Low`) to `wirepulse-core`, `Insights`, JSON/pretty CLI output, and history reports.
+- **Directional runs (`--download-only`, `--upload-only`):** Added `TransferDirection`, `Grant::with_direction`, SLA conflict checks, and directional SQLite diagnostics validation.
+- **Offline `history stats` and MCP `speed_stats`:** Added offline `min`, `p50`, `p95`, `max`, `mean`, `stddev`, and per-route statistics (`--json`, `--csv`, text, `--privacy` redaction), plus the 8th stdio MCP tool `speed_stats` (`1..=5000` row cap) and an unbreakable operator `--privacy` floor across all MCP tools.
+- **Opt-in multi-route latency probe (`routes --probe`):** Added `RouteLatencyGrant` and `wirepulse_engine::probe_route_latency` sending 4 tiny probes per route (`0` bytes Cloudflare, `1` byte HTTP 206 regional) sorted fastest first, with `--route ID`, `--dry-run`, and exit `3` denial under `--offline`.
+- **Bounded scheduled soak runs (`--watch`, `--iterations`):** Added `--watch <10..=3600>` and `--iterations <1..=100>` (default `3`, never infinite) with interruptible sleep, single CSV headers, and watch summaries.
+
+## v1.3.0 (`bb2f941`, 2026-12-25)
 
 - **Model verification and on-demand catalogue updates (`wirepulse models`):** Added offline `models list` filtering (provider, substring, context window, input price, reasoning, tool calling, structured output, open weights), explicit `models refresh` (`https://models.dev/api.json`, `16 MiB` cap, `0600` atomic cache at `~/.wirepulse/models-cache.json`), and combined `models verify` pairing edge transport QoS with current model metadata.
 - **Stdio MCP server (`wirepulse mcp`):** Zero-dependency JSON-RPC 2.0 MCP server exposing read-only offline tools (`speed_routes`, `speed_history`, `speed_doctor`, `models_list`) by default and fail-closed opt-in network tools (`endpoint_probe`, `models_verify`, `models_refresh`) behind `--allow-probes` and `--allow-refresh`.

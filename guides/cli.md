@@ -5,12 +5,15 @@ Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with n
 | Command or flag | Effect |
 | --- | --- |
 | `--offline` | Disable all network tests and connectivity probes. |
-| `routes` | List destinations, upload limits, and a local time-zone suggestion without sending any network probe. Add `--json` for scripts. |
+| `routes [--probe]` | List destinations, upload limits, and a local time-zone suggestion without sending any network probe. Add `--probe` to opt in to tiny 0/1-byte latency probes across all 7 approved routes ranked fastest first (supports `--route ID`, `--dry-run`, and exits `3` under `--offline`). |
 | `--route ID` | Select a fixed endpoint (`cloudflare`, `hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) for a session, or filter `history` by route ID. Regional routes cannot be combined with `--fallback`. |
 | `--ipv4`, `--ipv6` | Constrain measurement sockets to IPv4 or IPv6 (mutually exclusive). |
 | `--dry-run` | Preview the planned payload, IP family, retry policy, echo cap, and loaded-latency probe budget without sending traffic or writing files. |
-| `--loaded-latency` | Probe HTTP latency during transfers on direct Cloudflare runs without `--fallback` (at most 10 zero-byte probes per direction). |
+| `--loaded-latency` | Probe HTTP latency during transfers on direct Cloudflare runs without `--fallback` (at most 10 zero-byte probes per direction) and compute Apple `networkQuality`-style RPM responsiveness plus Waveform bufferbloat grading (`A+`–`F`). |
+| `--download-only`, `--upload-only` | Limit a one-shot run to latency plus download only or latency plus upload only (mutually exclusive). |
+| `--watch SECS`, `--iterations N` | Repeat a one-shot run every `10–3600` seconds for `1–100` iterations (default `3`, never infinite), with interruptible sleep and a watch summary. |
 | `--history [N]`, `history [N]` | Show the latest `N` saved runs (default 20, `0` for all). Combine with `--since`, `--until`, `--route`, `--offset`, and `--csv --csv-full`. |
+| `history [N] stats [--limit N]` | Compute offline `min`, `p50`, `p95`, `max`, `mean`, `stddev`, and per-route statistics over matching saved runs (`--privacy` omits route names; supports `--json` and `--csv`). |
 | `history prune --before TS` | Delete saved rows strictly earlier than `YYYY-MM-DD[ HH:MM]` and run `VACUUM`. Requires `--save` (use `--dry-run` to preview). |
 | `config show [--json]` | Print every active setting and its provenance (`cli`, `env`, `config.json`, `sqlite`, or `default`) without modifying disk. |
 | `--config PATH` | Load a specific JSON configuration file (overrides `WIREPULSE_CONFIG`; fails if missing). |
@@ -89,7 +92,9 @@ Example `~/.wirepulse/config.json`:
 
 A test runs one warmup probe followed by four timed latency probes (median of the middle pair, jitter from adjacent deltas), then streams download and upload in 16 KiB upload chunks with a 20 s per-chunk stall timeout. Regional latency probes enforce HTTP 206 and exactly one returned byte; regional upload replies are capped at 64 KiB.
 
-With `--loaded-latency` (or **L** on direct Cloudflare), WirePulse sends up to 10 extra zero-byte HTTP probes per direction during active transfers, subtracting idle RTT from the loaded median when at least three samples complete.
+With `--loaded-latency` (or **L** on direct Cloudflare), WirePulse sends up to 10 extra zero-byte HTTP probes per direction during active transfers, subtracting idle RTT from the loaded median when at least three samples complete. `Insights` also derives Apple `networkQuality`-style RPM responsiveness (`rpm_idle`, `rpm_download`, `rpm_upload`, `rpm_working`, `High`/`Medium`/`Low`) and a Waveform bufferbloat grade (`A+` <= 5 ms, `A` <= 30 ms, `B` <= 60 ms, `C` <= 200 ms, `D` <= 400 ms, `F` > 400 ms).
+
+To rank routes by measured round-trip latency, run `wirepulse routes --probe` (4 tiny requests per route: 1 warmup + 3 scored; `0` payload bytes on Cloudflare, `4` bytes per regional route, `24` bytes total across all 7 routes). Add `--route ID` to probe a single route or `--dry-run --offline` to preview the exact request budget without sending traffic.
 
 ## Automation recipes
 

@@ -6,7 +6,7 @@ Embed `wirepulse-core` in Rust applications, CI runners, and AI agent harnesses 
 
 | Crate | Purpose | Unsafe code | Binary deps |
 | --- | --- | --- | --- |
-| `wirepulse-core` | Single-use grants (`Grant`, `ProbeGrant`, `CatalogRefreshGrant`), routes, `ModelFilter`, `summarize_verification`, and shared types | Forbidden | None |
+| `wirepulse-core` | Single-use grants (`Grant`, `ProbeGrant`, `RouteLatencyGrant`, `CatalogRefreshGrant`), `TransferDirection`, `compute_responsiveness` (`BufferbloatGrade` / `ResponsivenessRating`), routes, `ModelFilter`, `summarize_verification`, and shared types | Forbidden | None |
 | `wirepulse-engine` | Bounded HTTP transfers, single-resolve SSRF probing, OS-native TLS root loading, hop tracing, transport QoS, and `models.dev` download | Forbidden | None |
 | `wirepulse-dashboard` | OpenTUI terminal layout, 8 WCAG AA themes, braille plots, and keyboard navigation | Forbidden | Via `opentui-term-sys` |
 | `opentui-term-sys` | Safe wrapper around the optional versioned `opentui-term-abi` C static library | Isolated FFI only | Optional prebuilt staticlib |
@@ -44,8 +44,10 @@ fn build_speed_grant() -> Result<Grant, String> {
 ```
 
 - Presets: `25`, `50`, or `100` MB download (`25/10`, `50/20`, `100/25` MB on Cloudflare; regional uploads cap at `15` MB).
+- Directional modes: call `.with_direction(TransferDirection::DownloadOnly)` or `.with_direction(TransferDirection::UploadOnly)` to skip the opposite transfer phase (`TransferDirection::Both` is default).
 - Deadline window: `1..=120_000` ms.
-- Loaded latency: call `.with_loaded_latency()?` on direct Cloudflare grants without `--fallback` (up to `10` zero-byte HTTP GET probes per direction).
+- Loaded latency and responsiveness: call `.with_loaded_latency()?` on direct Cloudflare grants without `--fallback` (up to `10` zero-byte HTTP GET probes per direction), then pass idle and loaded medians to `compute_responsiveness(...)` for Apple `networkQuality`-style RPM and Waveform `BufferbloatGrade` (`A+`–`F`).
+- Multi-route latency ranking: construct a single-use `RouteLatencyGrant::new(routes, Duration::from_secs(30))?` (`1..=7` approved routes, `1..=30_000` ms window) to send 1 warmup + 3 scored tiny probes per route sorted fastest first.
 
 ### 2. Endpoint transport quality grant (`ProbeGrant`)
 

@@ -2,13 +2,13 @@ use crate::{
     Result,
     history::{self, Filter, Run},
     options::{Format, Settings},
-    quality::{self, Insights, Ranges},
+    quality::{self, HistoryStats, Insights, Ranges},
     sla::{Assertions, Thresholds},
 };
 use serde_json::{Value, json};
 use wirepulse_core::{
-    HttpStepEvent, ProxyMode, Route, THEMES, now_utc_rfc3339_ms, proxy_env_present,
-    redacted_proxy_url,
+    HttpStepEvent, ProxyMode, Route, THEMES, TransferDirection, now_utc_rfc3339_ms,
+    proxy_env_present, redacted_proxy_url,
 };
 
 pub fn json_line(value: &Value) -> Result<()> {
@@ -183,14 +183,38 @@ fn proxy_summary(settings: &Settings) -> String {
     }
 }
 
-pub fn preview(settings: &Settings) -> Result<()> {
+pub fn preview(
+    settings: &Settings,
+    direction: TransferDirection,
+    watch: Option<(u64, u16)>,
+) -> Result<()> {
     let route = settings.route;
-    let (down, up) = route.payload(settings.size)?;
+    let (raw_down, raw_up) = route.payload(settings.size)?;
+    let down = if direction.includes_download() {
+        raw_down
+    } else {
+        0
+    };
+    let up = if direction.includes_upload() {
+        raw_up
+    } else {
+        0
+    };
     let retry = if settings.fallback {
         let alternate = wirepulse_core::Route::Nuremberg;
-        let (down, up) = alternate.payload(settings.size)?;
-        Some(json!({"route":alternate.id(), "payload_mb":down + up,
-            "down_mb":down, "up_mb":up, "echo_possible":false,
+        let (alt_down, alt_up) = alternate.payload(settings.size)?;
+        let r_down = if direction.includes_download() {
+            alt_down
+        } else {
+            0
+        };
+        let r_up = if direction.includes_upload() {
+            alt_up
+        } else {
+            0
+        };
+        Some(json!({"route":alternate.id(), "payload_mb":r_down + r_up,
+            "down_mb":r_down, "up_mb":r_up, "echo_possible":false,
             "download_host":alternate.download_host(), "upload_host":alternate.upload_host()}))
     } else {
         None
@@ -200,8 +224,8 @@ pub fn preview(settings: &Settings) -> Result<()> {
     } else {
         0
     };
-    json_line(
-        &json!({"ok":true,"dry_run":true,"down_mb":down,"up_mb":up,"fallback":settings.fallback,"saved":false,
+    let mut doc = json!({"ok":true,"dry_run":true,"direction":direction.as_str(),
+        "down_mb":down,"up_mb":up,"fallback":settings.fallback,"saved":false,
         "route":route.id(), "download_host":route.download_host(), "upload_host":route.upload_host(),
         "payload_mb":down + up, "possible_retry":retry, "echo_possible":false,
         "loaded_latency":settings.loaded_latency, "max_extra_probes_per_direction":probes,
@@ -211,8 +235,182 @@ pub fn preview(settings: &Settings) -> Result<()> {
         "proxy_env_present":proxy_env_present(),
         "ca_certs_count":settings.transport.ca_certs.len(),
         "use_env_ca":settings.transport.use_env_ca,
-        "traffic_note":"Payload excludes headers, metadata, probes, retry and reply traffic"}),
-    )
+        "traffic_note":"Payload excludes headers, metadata, probes, retry and reply traffic"});
+    if let Some((interval_secs, iterations)) = watch
+        && let Some(map) = doc.as_object_mut()
+    {
+        let iters = u64::from(iterations);
+        map.insert(
+            "watch".into(),
+            json!({
+                "interval_secs": interval_secs,
+                "iterations": iterations,
+                "total_down_mb": u64::from(down) * iters,
+                "total_up_mb": u64::from(up) * iters,
+                "total_payload_mb": u64::from(down + up) * iters,
+            }),
+        );
+    }
+    json_line(&doc)
+}
+
+pub fn history_stats(
+    settings: &Settings,
+    limit: usize,
+    format: Format,
+    filter: &Filter,
+) -> Result<()> {
+    let (total, matched, runs) =
+        history::read_filtered(&settings.path, limit, settings.private, filter)?;
+    let stats = HistoryStats::compute(&runs, settings.private);
+    if matches!(format, Format::Json | Format::Ndjson) {
+        return json_line(&json!({
+            "ok": true,
+            "total_runs": total,
+            "matched_runs": matched,
+            "analyzed_runs": stats.count,
+            "privacy_mode": settings.private,
+            "stats": stats,
+        }));
+    }
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if format == Format::Csv {
+        writeln!(out, "metric,count,min,p50,p95,max,mean,stddev")?;
+        for (name, metric) in [
+            ("ping_ms", &stats.ping_ms),
+            ("jitter_ms", &stats.jitter_ms),
+            ("download_mbps", &stats.download_mbps),
+            ("upload_mbps", &stats.upload_mbps),
+        ] {
+            if let Some(m) = metric {
+                writeln!(
+                    out,
+                    "{name},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                    m.count, m.min, m.p50, m.p95, m.max, m.mean, m.stddev
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    let dash = if settings.ascii { "-" } else { "—" };
+    writeln!(
+        out,
+        "WirePulse {dash} History Stats ({} analyzed of {matched} matching, {total} total)",
+        stats.count
+    )?;
+    if stats.count == 0 {
+        writeln!(out, "No matching saved tests.")?;
+        return Ok(());
+    }
+    if let (Some(first), Some(last)) = (&stats.first_at, &stats.last_at) {
+        writeln!(out, "Window: {first} -> {last}")?;
+    }
+    writeln!(
+        out,
+        "{:<15} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "Metric", "N", "Min", "p50", "p95", "Max", "Mean", "StdDev"
+    )?;
+    for (label, metric) in [
+        ("Ping (ms)", &stats.ping_ms),
+        ("Jitter (ms)", &stats.jitter_ms),
+        ("Download (Mbps)", &stats.download_mbps),
+        ("Upload (Mbps)", &stats.upload_mbps),
+    ] {
+        if let Some(m) = metric {
+            writeln!(
+                out,
+                "{label:<15} {:>5} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
+                m.count, m.min, m.p50, m.p95, m.max, m.mean, m.stddev
+            )?;
+        }
+    }
+    if !stats.by_route.is_empty() {
+        writeln!(out, "\nBy route:")?;
+        for r in &stats.by_route {
+            writeln!(
+                out,
+                "  {:<10} n={:<4} p50 ping {:>6.1} ms  down {:>7.2} Mbps  up {:>7.2} Mbps",
+                r.route,
+                r.count,
+                r.median_ping_ms.unwrap_or(0.0),
+                r.median_download_mbps.unwrap_or(0.0),
+                r.median_upload_mbps.unwrap_or(0.0),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn watch_summary_json(
+    settings: &Settings,
+    interval_secs: u64,
+    iterations: u16,
+    runs: &[Run],
+    sla: &Thresholds,
+    all_passed: bool,
+) -> Result<()> {
+    let stats = HistoryStats::compute(runs, settings.private);
+    let run_insights: Vec<Insights> = runs
+        .iter()
+        .map(|row| Insights::new(&row.data, &[], settings.private))
+        .collect();
+    let mut doc = json!({
+        "ok": all_passed,
+        "watch": true,
+        "interval_secs": interval_secs,
+        "iterations": iterations,
+        "completed": runs.len(),
+        "privacy_mode": settings.private,
+        "runs": runs,
+        "insights": run_insights,
+        "stats": stats,
+    });
+    if sla.any()
+        && let Some(map) = doc.as_object_mut()
+    {
+        let per_run: Vec<Assertions> = runs.iter().map(|r| sla.evaluate(Some(r))).collect();
+        map.insert(
+            "assertions".into(),
+            json!({ "passed": all_passed, "per_run": per_run }),
+        );
+    }
+    response(&doc, u8::from(!all_passed))
+}
+
+pub fn stream_watch_summary(
+    settings: &Settings,
+    interval_secs: u64,
+    iterations: u16,
+    runs: &[Run],
+    all_passed: bool,
+) -> Result<()> {
+    let stats = HistoryStats::compute(runs, settings.private);
+    write_record(&json!({
+        "event": "watch_summary",
+        "ts_utc": now_utc_rfc3339_ms(),
+        "ok": all_passed,
+        "interval_secs": interval_secs,
+        "iterations": iterations,
+        "completed": runs.len(),
+        "stats": stats,
+    }))
+}
+
+pub fn watch_summary_text(settings: &Settings, runs: &[Run]) -> Result<()> {
+    let stats = HistoryStats::compute(runs, settings.private);
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let sep = if settings.ascii { "|" } else { "·" };
+    let p_p50 = stats.ping_ms.as_ref().map_or(0.0, |m| m.p50);
+    let d_p50 = stats.download_mbps.as_ref().map_or(0.0, |m| m.p50);
+    let u_p50 = stats.upload_mbps.as_ref().map_or(0.0, |m| m.p50);
+    writeln!(
+        out,
+        "Watch summary ({} runs): p50 ping {p_p50:.1} ms {sep} down {d_p50:.2} Mbps {sep} up {u_p50:.2} Mbps",
+        stats.count
+    )?;
+    Ok(())
 }
 
 pub fn stream_progress(p: &wirepulse_core::Progress, run_id: &str, elapsed_ms: f64) -> Result<()> {
@@ -362,11 +560,25 @@ pub fn result(
     stream: bool,
     run_id: Option<&str>,
 ) -> Result<bool> {
+    result_with_header(row, settings, format, sla, stream, run_id, true)
+}
+
+pub fn result_with_header(
+    row: &Run,
+    settings: &Settings,
+    format: Format,
+    sla: &Thresholds,
+    stream: bool,
+    run_id: Option<&str>,
+    include_header: bool,
+) -> Result<bool> {
     let assertions: Option<Assertions> = sla.any().then(|| sla.evaluate(Some(row)));
     let passed = assertions.as_ref().is_none_or(|a| a.passed);
     if matches!(format, Format::Simple | Format::Csv) {
         let mut out = std::io::stdout().lock();
-        header(&mut out, format, false)?;
+        if include_header {
+            header(&mut out, format, false)?;
+        }
         plain(&mut out, row, format, false, settings.private)?;
         if format == Format::Simple
             && let Some(check) = &assertions

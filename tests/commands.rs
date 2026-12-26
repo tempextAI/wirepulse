@@ -1496,6 +1496,7 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
             serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"speed_routes","arguments":{"size_mb":50}}}),
             serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"endpoint_probe","arguments":{"preset":"ai"}}}),
             serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"models_refresh","arguments":{"dry_run":true}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"speed_stats","arguments":{}}}),
         ];
         for req in requests {
             writeln!(stdin, "{req}")?;
@@ -1511,11 +1512,11 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
         .lines()
         .map(serde_json::from_str)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wirepulse");
     assert_eq!(
         lines[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(7)
+        Some(8)
     );
     assert_eq!(lines[3]["result"]["isError"], false);
     assert_eq!(
@@ -1525,6 +1526,8 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
     assert_eq!(lines[4]["result"]["isError"], false);
     assert_eq!(lines[5]["result"]["isError"], true);
     assert_eq!(lines[6]["result"]["isError"], false);
+    assert_eq!(lines[7]["result"]["isError"], false);
+    assert_eq!(lines[7]["result"]["structuredContent"]["analyzed"], 0);
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
@@ -1576,5 +1579,288 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
         reply["result"]["structuredContent"]["verified"][0]["transport_ok"],
         true
     );
+    Ok(())
+}
+
+#[test]
+fn directional_watch_routes_probe_and_history_stats_contracts() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+
+    // 1. Directional dry-run previews and SLA guardrails.
+    let down_dry = run(
+        home.path(),
+        &["run", "--download-only", "--dry-run", "--offline", "--json"],
+    )?;
+    assert!(down_dry.status.success());
+    let down_json: Value = serde_json::from_slice(&down_dry.stdout)?;
+    assert_eq!(down_json["direction"], "download");
+    assert_eq!(down_json["down_mb"], 25);
+    assert_eq!(down_json["up_mb"], 0);
+    assert_eq!(down_json["payload_mb"], 25);
+
+    let up_dry = run(
+        home.path(),
+        &["run", "--upload-only", "--dry-run", "--offline", "--json"],
+    )?;
+    assert!(up_dry.status.success());
+    let up_json: Value = serde_json::from_slice(&up_dry.stdout)?;
+    assert_eq!(up_json["direction"], "upload");
+    assert_eq!(up_json["down_mb"], 0);
+    assert_eq!(up_json["up_mb"], 10);
+    assert_eq!(up_json["payload_mb"], 10);
+
+    assert_eq!(
+        run(
+            home.path(),
+            &["run", "--download-only", "--min-up", "10", "--offline"]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &["run", "--upload-only", "--min-down", "10", "--offline"]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // 2. Bounded --watch and --iterations preview and guardrails.
+    let watch_dry = run(
+        home.path(),
+        &[
+            "run",
+            "--watch",
+            "30",
+            "--iterations",
+            "4",
+            "--download-only",
+            "--dry-run",
+            "--offline",
+            "--json",
+        ],
+    )?;
+    assert!(watch_dry.status.success());
+    let watch_json: Value = serde_json::from_slice(&watch_dry.stdout)?;
+    assert_eq!(watch_json["watch"]["interval_secs"], 30);
+    assert_eq!(watch_json["watch"]["iterations"], 4);
+    assert_eq!(watch_json["watch"]["total_down_mb"], 100);
+    assert_eq!(watch_json["watch"]["total_up_mb"], 0);
+    assert_eq!(watch_json["watch"]["total_payload_mb"], 100);
+
+    assert_eq!(
+        run(home.path(), &["run", "--iterations", "5", "--offline"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(home.path(), &["run", "--watch", "30", "--offline"])?
+            .status
+            .code(),
+        Some(3)
+    );
+
+    // 3. routes --probe dry-run (all 7 and single --route) and offline refusal.
+    let routes_dry = run(
+        home.path(),
+        &["routes", "--probe", "--dry-run", "--offline", "--json"],
+    )?;
+    assert!(routes_dry.status.success());
+    let routes_json: Value = serde_json::from_slice(&routes_dry.stdout)?;
+    assert_eq!(routes_json["dry_run"], true);
+    assert_eq!(routes_json["probed"], false);
+    assert_eq!(routes_json["route_count"], 7);
+    assert_eq!(routes_json["requests_per_route"], 4);
+    assert_eq!(routes_json["total_requests"], 28);
+    assert_eq!(routes_json["total_payload_bytes"], 24);
+
+    let single_route_dry = run(
+        home.path(),
+        &[
+            "routes",
+            "--probe",
+            "--route",
+            "hil",
+            "--dry-run",
+            "--offline",
+            "--json",
+        ],
+    )?;
+    assert!(single_route_dry.status.success());
+    let single_json: Value = serde_json::from_slice(&single_route_dry.stdout)?;
+    assert_eq!(single_json["route_count"], 1);
+    assert_eq!(single_json["total_requests"], 4);
+    assert_eq!(single_json["total_payload_bytes"], 4);
+
+    // --man combined with --dry-run --watch or history <N> prune fails with exit 2.
+    assert_eq!(
+        run(home.path(), &["--man", "--dry-run", "--watch", "30"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "--offline",
+                "history",
+                "5",
+                "prune",
+                "--before",
+                "2026-01-01"
+            ]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+
+    assert_eq!(
+        run(home.path(), &["routes", "--probe", "--offline", "--json"])?
+            .status
+            .code(),
+        Some(3)
+    );
+
+    // 4. history stats, responsiveness/bufferbloat insights, and privacy redaction.
+    assert!(run(home.path(), &["init", "--offline"])?.status.success());
+    let db = home.path().join(".wirepulse/history.db");
+    let conn = rusqlite::Connection::open(&db)?;
+    let loaded_diag = serde_json::json!({
+        "download_ms": 1200.0,
+        "upload_ms": 1100.0,
+        "echo_bytes": 2,
+        "retry": false,
+        "prior_download_bytes": 0,
+        "prior_upload_bytes": 0,
+        "loaded": {
+            "download_ms": 35.0,
+            "upload_ms": 48.0,
+            "download_samples": 5,
+            "upload_samples": 5
+        }
+    })
+    .to_string();
+    let down_only_diag = serde_json::json!({
+        "download_ms": 950.0,
+        "upload_ms": 0.0,
+        "echo_bytes": 0,
+        "retry": false,
+        "prior_download_bytes": 0,
+        "prior_upload_bytes": 0,
+        "loaded": null
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server,diagnostics) VALUES
+         ('2026-12-20 09:00', 22.0, 2.0, 200.0, 40.0, 50, 15, 'hil-speed.hetzner.com / laxspeed.sharktech.net', NULL),
+         ('2026-12-21 10:00', 18.0, 1.5, 260.0, 0.0, 25, 0, 'speed.cloudflare.com', ?1),
+         ('2026-12-22 11:00', 20.0, 1.0, 320.0, 80.0, 25, 10, 'speed.cloudflare.com', ?2)",
+        rusqlite::params![down_only_diag, loaded_diag],
+    )?;
+    drop(conn);
+
+    // Check latest_insights.responsiveness & Bufferbloat grade in history JSON.
+    let hist = run(home.path(), &["--offline", "history", "--json"])?;
+    assert!(hist.status.success());
+    let hist_json: Value = serde_json::from_slice(&hist.stdout)?;
+    assert_eq!(
+        hist_json["latest_insights"]["responsiveness"]["bufferbloat_grade"],
+        "A"
+    );
+    assert_eq!(
+        hist_json["latest_insights"]["responsiveness"]["rpm_idle"],
+        3000
+    );
+    assert_eq!(
+        hist_json["latest_insights"]["responsiveness"]["rpm_working"],
+        1250
+    );
+    // Directional row preserved its diagnostics instead of dropping them.
+    assert!(hist_json["runs"][1]["diagnostics"].is_object());
+    assert_eq!(hist_json["runs"][1]["diagnostics"]["upload_ms"], 0.0);
+
+    // history stats JSON, CSV, and --privacy.
+    let stats = run(home.path(), &["--offline", "history", "stats", "--json"])?;
+    assert!(stats.status.success());
+    let stats_json: Value = serde_json::from_slice(&stats.stdout)?;
+    assert_eq!(stats_json["analyzed_runs"], 3);
+    assert_eq!(stats_json["stats"]["ping_ms"]["p50"], 20.0);
+    assert_eq!(stats_json["stats"]["download_mbps"]["count"], 3);
+    assert_eq!(stats_json["stats"]["upload_mbps"]["count"], 2);
+    assert_eq!(
+        stats_json["stats"]["by_route"].as_array().map(Vec::len),
+        Some(2)
+    );
+    // Cloudflare per-route upload median ignores the skipped download-only row (80.0, not 40.0).
+    let cf_route = stats_json["stats"]["by_route"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r["route"] == "cloudflare"))
+        .ok_or("missing cloudflare route stats")?;
+    assert_eq!(cf_route["median_upload_mbps"], 80.0);
+
+    // history stats --limit bounds analyzed rows.
+    let limited_stats = run(
+        home.path(),
+        &["--offline", "history", "stats", "--limit", "2", "--json"],
+    )?;
+    assert!(limited_stats.status.success());
+    let limited_json: Value = serde_json::from_slice(&limited_stats.stdout)?;
+    assert_eq!(limited_json["analyzed_runs"], 2);
+
+    // Operator --privacy is a floor in MCP speed_stats even if caller passes privacy:false.
+    let mut priv_mcp = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--offline", "--privacy", "mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = priv_mcp.stdin.take() {
+        use std::io::Write;
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"speed_stats","arguments":{"privacy":false}}})
+        )?;
+    }
+    let priv_mcp_out = priv_mcp.wait_with_output()?;
+    assert!(priv_mcp_out.status.success());
+    let mcp_reply: Value = serde_json::from_slice(&priv_mcp_out.stdout)?;
+    assert_eq!(mcp_reply["result"]["isError"], false);
+    assert_eq!(
+        mcp_reply["result"]["structuredContent"]["privacy_mode"],
+        true
+    );
+    assert_eq!(
+        mcp_reply["result"]["structuredContent"]["stats"]["by_route"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let priv_stats = run(
+        home.path(),
+        &["--offline", "--privacy", "history", "stats", "--json"],
+    )?;
+    assert!(priv_stats.status.success());
+    let priv_json: Value = serde_json::from_slice(&priv_stats.stdout)?;
+    assert_eq!(
+        priv_json["stats"]["by_route"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let csv_stats = run(home.path(), &["--offline", "history", "stats", "--csv"])?;
+    assert!(csv_stats.status.success());
+    let csv_text = String::from_utf8(csv_stats.stdout)?;
+    assert!(csv_text.starts_with("metric,count,min,p50,p95,max,mean,stddev\n"));
+    assert!(csv_text.contains("download_mbps,3,"));
     Ok(())
 }

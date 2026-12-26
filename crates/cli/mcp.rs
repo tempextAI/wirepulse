@@ -1,16 +1,17 @@
 //! Zero-dependency stdio JSON-RPC 2.0 Model Context Protocol (MCP) server.
 //!
 //! Defaults strictly to offline, read-only agent tools (`speed_routes`,
-//! `speed_history`, `speed_doctor`, `models_list`). Active network tools
-//! (`endpoint_probe`, `models_verify`, `models_refresh`) fail closed unless the
-//! operator explicitly starts `wirepulse mcp` with `--allow-probes` and/or
-//! `--allow-refresh` (and without `--offline`).
+//! `speed_history`, `speed_stats`, `speed_doctor`, `models_list`). Active
+//! network tools (`endpoint_probe`, `models_verify`, `models_refresh`) fail
+//! closed unless the operator explicitly starts `wirepulse mcp` with
+//! `--allow-probes` and/or `--allow-refresh` (and without `--offline`).
 
 use crate::{
     Result, history,
     models_cmd::{self, VerifyRequest},
     options::{McpCommand, Options, ProbePresetArg, SaveMode, Settings},
     probe::{self, ProbeArgs},
+    quality::HistoryStats,
     routes,
 };
 use serde::Deserialize;
@@ -84,6 +85,22 @@ fn tool_definitions() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "route": { "type": "string" },
+                        "since": { "type": "string" },
+                        "until": { "type": "string" },
+                        "privacy": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "speed_stats",
+                "description": "Compute offline min, p50, p95, max, mean, stddev, and per-route statistics over saved local SQLite speed-test history (capped at 5000 rows). Operator --privacy cannot be disabled by callers; defaults to privacy=true.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 5000 },
                         "route": { "type": "string" },
                         "since": { "type": "string" },
                         "until": { "type": "string" },
@@ -264,10 +281,11 @@ fn tool_speed_routes(args: &Value, settings: &Settings) -> std::result::Result<V
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(settings.size);
-    let private = args
-        .get("privacy")
-        .and_then(Value::as_bool)
-        .unwrap_or(settings.private);
+    let private = settings.private
+        || args
+            .get("privacy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     routes::routes_json(settings.route, size, private).map_err(|e| e.to_string())
 }
 
@@ -282,7 +300,7 @@ fn tool_speed_history(args: &Value, settings: &Settings) -> std::result::Result<
         Some(raw) => Some(raw.parse::<wirepulse_core::Route>()?),
         None => None,
     };
-    let privacy = args.get("privacy").and_then(Value::as_bool).unwrap_or(true);
+    let privacy = settings.private || args.get("privacy").and_then(Value::as_bool).unwrap_or(true);
     let filter = history::Filter {
         since: args.get("since").and_then(Value::as_str).map(str::to_owned),
         until: args.get("until").and_then(Value::as_str).map(str::to_owned),
@@ -307,14 +325,70 @@ fn tool_speed_history(args: &Value, settings: &Settings) -> std::result::Result<
     }))
 }
 
+fn parse_opt_str(args: &Value, key: &str) -> std::result::Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn parse_opt_bool(args: &Value, key: &str) -> std::result::Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn tool_speed_stats(args: &Value, settings: &Settings) -> std::result::Result<Value, String> {
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 5000,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "`limit` must be an integer between 1 and 5000".to_owned())?;
+            if !(1..=5000).contains(&n) {
+                return Err("`limit` must be between 1 and 5000".into());
+            }
+            n
+        }
+    };
+    let route = match parse_opt_str(args, "route")? {
+        Some(raw) => Some(raw.parse::<wirepulse_core::Route>()?),
+        None => None,
+    };
+    let privacy = settings.private || parse_opt_bool(args, "privacy")?.unwrap_or(true);
+    let filter = history::Filter {
+        since: parse_opt_str(args, "since")?,
+        until: parse_opt_str(args, "until")?,
+        route,
+        offset: 0,
+    };
+    let (total_saved, total_matching, runs) =
+        history::read_filtered(&settings.path, limit, privacy, &filter)
+            .map_err(|e| e.to_string())?;
+    let stats = HistoryStats::compute(&runs, privacy);
+    Ok(json!({
+        "ok": true,
+        "privacy_mode": privacy,
+        "total_saved": total_saved,
+        "total_matching": total_matching,
+        "analyzed": stats.count,
+        "stats": stats,
+    }))
+}
+
 async fn tool_speed_doctor(
     args: &Value,
     settings: &Settings,
 ) -> std::result::Result<Value, String> {
-    let privacy = args
-        .get("privacy")
-        .and_then(Value::as_bool)
-        .unwrap_or(settings.private);
+    let privacy = settings.private
+        || args
+            .get("privacy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let check_env = args
         .get("agent_env")
         .and_then(Value::as_bool)
@@ -402,10 +476,11 @@ async fn tool_endpoint_probe(
     }
     let count = parse_count(args)?;
     let hops = args.get("hops").and_then(Value::as_bool).unwrap_or(false);
-    let privacy = args
-        .get("privacy")
-        .and_then(Value::as_bool)
-        .unwrap_or(settings.private);
+    let privacy = settings.private
+        || args
+            .get("privacy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let dry_run = args
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -537,6 +612,7 @@ async fn dispatch_tool(
     let outcome: std::result::Result<Value, String> = match name {
         "speed_routes" => tool_speed_routes(arguments, settings),
         "speed_history" => tool_speed_history(arguments, settings),
+        "speed_stats" => tool_speed_stats(arguments, settings),
         "speed_doctor" => tool_speed_doctor(arguments, settings).await,
         "models_list" => {
             let filter = parse_filter(arguments);

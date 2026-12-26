@@ -2,7 +2,8 @@
 //! of which hosts handled an older measurement.
 use crate::history::Run;
 use serde::Serialize;
-use wirepulse_core::{Measurement, Route};
+use std::collections::BTreeMap;
+use wirepulse_core::{Measurement, Responsiveness, Route, compute_responsiveness};
 
 const MIN_MATCHES: usize = 3;
 const MAX_MATCHES: usize = 20;
@@ -129,6 +130,193 @@ pub fn baseline(m: &Measurement, older: &[Run]) -> Option<Baseline> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MetricStats {
+    pub count: usize,
+    pub min: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub stddev: f64,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return sorted.first().copied();
+    }
+    let last = sorted.len() - 1;
+    let pos = p.clamp(0.0, 1.0) * last as f64;
+    let lo_idx = sorted
+        .iter()
+        .enumerate()
+        .take_while(|(i, _)| (*i as f64) <= pos)
+        .last()
+        .map_or(0, |(i, _)| i);
+    let hi_idx = (lo_idx + 1).min(last);
+    let frac = (pos - lo_idx as f64).clamp(0.0, 1.0);
+    let lo = *sorted.get(lo_idx)?;
+    let hi = *sorted.get(hi_idx)?;
+    Some(lo + (hi - lo) * frac)
+}
+
+fn compute_metric_stats(mut sorted: Vec<f64>) -> Option<MetricStats> {
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len();
+    let min = *sorted.first()?;
+    let max = *sorted.last()?;
+    let p50 = percentile_sorted(&sorted, 0.50)?;
+    let p95 = percentile_sorted(&sorted, 0.95)?;
+    let mean = sorted.iter().sum::<f64>() / count as f64;
+    let variance = sorted
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / count as f64;
+    let stddev = variance.sqrt();
+    Some(MetricStats {
+        count,
+        min: round2(min),
+        p50: round2(p50),
+        p95: round2(p95),
+        max: round2(max),
+        mean: round2(mean),
+        stddev: round2(stddev),
+    })
+}
+
+pub fn metric_stats(values: impl Iterator<Item = f64>) -> Option<MetricStats> {
+    let finite: Vec<f64> = values.filter(|v| v.is_finite() && *v >= 0.0).collect();
+    compute_metric_stats(finite)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RouteStats {
+    pub route: String,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_ping_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_download_mbps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_upload_mbps: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HistoryStats {
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ping_ms: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter_ms: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_mbps: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_mbps: Option<MetricStats>,
+    pub by_route: Vec<RouteStats>,
+}
+
+impl HistoryStats {
+    /// Compute aggregate offline statistics across saved or watched runs in any order.
+    pub fn compute(rows: &[Run], private: bool) -> Self {
+        let first_at = rows
+            .iter()
+            .map(|r| r.tested_at.as_str())
+            .filter(|s| !s.is_empty())
+            .min()
+            .map(str::to_owned);
+        let last_at = rows
+            .iter()
+            .map(|r| r.tested_at.as_str())
+            .filter(|s| !s.is_empty())
+            .max()
+            .map(str::to_owned);
+        let ping_ms = metric_stats(rows.iter().map(|r| r.data.ping_ms));
+        let jitter_ms = metric_stats(
+            rows.iter()
+                .filter(|r| r.jitter_recorded)
+                .map(|r| r.data.jitter_ms),
+        );
+        let download_mbps = metric_stats(
+            rows.iter()
+                .filter(|r| r.data.down_mb > 0.0 || r.data.download_mbps > 0.0)
+                .map(|r| r.data.download_mbps),
+        );
+        let upload_mbps = metric_stats(
+            rows.iter()
+                .filter(|r| r.data.up_mb > 0.0 || r.data.upload_mbps > 0.0)
+                .map(|r| r.data.upload_mbps),
+        );
+        let mut by_route = Vec::new();
+        if !private {
+            let mut groups: BTreeMap<&'static str, Vec<&Run>> = BTreeMap::new();
+            for row in rows {
+                let id = hosts(&row.data)
+                    .and_then(|(down, up)| {
+                        Route::ALL
+                            .into_iter()
+                            .find(|r| r.download_host() == down && r.upload_host() == up)
+                    })
+                    .map_or("unknown", Route::id);
+                groups.entry(id).or_default().push(row);
+            }
+            for (route, group) in groups {
+                let count = group.len();
+                let median_ping_ms =
+                    metric_stats(group.iter().map(|r| r.data.ping_ms)).map(|s| s.p50);
+                let median_download_mbps = metric_stats(
+                    group
+                        .iter()
+                        .filter(|r| r.data.down_mb > 0.0 || r.data.download_mbps > 0.0)
+                        .map(|r| r.data.download_mbps),
+                )
+                .map(|s| s.p50);
+                let median_upload_mbps = metric_stats(
+                    group
+                        .iter()
+                        .filter(|r| r.data.up_mb > 0.0 || r.data.upload_mbps > 0.0)
+                        .map(|r| r.data.upload_mbps),
+                )
+                .map(|s| s.p50);
+                by_route.push(RouteStats {
+                    route: route.into(),
+                    count,
+                    median_ping_ms,
+                    median_download_mbps,
+                    median_upload_mbps,
+                });
+            }
+        }
+        Self {
+            count: rows.len(),
+            first_at,
+            last_at,
+            ping_ms,
+            jitter_ms,
+            download_mbps,
+            upload_mbps,
+            by_route,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Insights {
     download_host: Option<&'static str>,
@@ -139,6 +327,8 @@ pub struct Insights {
     download_added_ms: Option<f64>,
     upload_added_ms: Option<f64>,
     largest_delay_increase: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responsiveness: Option<Responsiveness>,
     short_download: Option<bool>,
     short_upload: Option<bool>,
 }
@@ -148,9 +338,12 @@ impl Insights {
         let pair = if private { None } else { hosts(m) };
         let d = m.diagnostics.as_ref();
         let loaded = d.and_then(|v| v.loaded.as_ref());
-        let payload_mb =
-            (m.down_mb.is_finite() && m.up_mb.is_finite() && m.down_mb > 0.0 && m.up_mb > 0.0)
-                .then_some(m.down_mb + m.up_mb);
+        let payload_mb = (m.down_mb.is_finite()
+            && m.up_mb.is_finite()
+            && m.down_mb >= 0.0
+            && m.up_mb >= 0.0
+            && (m.down_mb > 0.0 || m.up_mb > 0.0))
+            .then_some(m.down_mb + m.up_mb);
         let accounted_mb = payload_mb.zip(d).map(|(payload, v)| {
             payload
                 + (v.echo_bytes as f64
@@ -164,7 +357,7 @@ impl Insights {
         };
         let download_added_ms = delta(loaded.and_then(|v| v.download_ms));
         let upload_added_ms = delta(loaded.and_then(|v| v.upload_ms));
-        // Compare only complete finite observations, never grade a line or infer packet loss.
+        // Compare only complete finite observations; never infer packet loss.
         let largest_delay_increase =
             download_added_ms
                 .zip(upload_added_ms)
@@ -182,6 +375,11 @@ impl Insights {
                         "Upload"
                     })
                 });
+        let responsiveness = compute_responsiveness(
+            m.ping_ms,
+            loaded.and_then(|v| v.download_ms),
+            loaded.and_then(|v| v.upload_ms),
+        );
         Self {
             download_host: pair.map(|p| p.0),
             upload_host: pair.map(|p| p.1),
@@ -191,6 +389,7 @@ impl Insights {
             download_added_ms,
             upload_added_ms,
             largest_delay_increase,
+            responsiveness,
             short_download: d.map(|v| {
                 v.download_ms.is_finite() && v.download_ms > 0.0 && v.download_ms < SHORT_MS
             }),
@@ -229,7 +428,14 @@ impl Insights {
             rows.push(("Timing".into(), "Not recorded".into()));
             return rows;
         };
-        for (label, ms) in [("Download", d.download_ms), ("Upload", d.upload_ms)] {
+        for (label, ms, mb) in [
+            ("Download", d.download_ms, m.down_mb),
+            ("Upload", d.upload_ms, m.up_mb),
+        ] {
+            if mb == 0.0 && ms == 0.0 {
+                rows.push((label.into(), "Skipped".into()));
+                continue;
+            }
             let note = if ms.is_finite() && ms > 0.0 && ms < SHORT_MS {
                 " · short sample"
             } else {
@@ -255,20 +461,25 @@ impl Insights {
         }
         if let Some(load) = &d.loaded {
             rows.push(("Idle RTT".into(), format!("{:.1} ms", m.ping_ms)));
-            for (label, ms, delta, n) in [
+            for (label, ms, delta, n, skipped) in [
                 (
                     "Down RTT",
                     load.download_ms,
                     self.download_added_ms,
                     load.download_samples,
+                    m.down_mb == 0.0 && d.download_ms == 0.0,
                 ),
                 (
                     "Up RTT",
                     load.upload_ms,
                     self.upload_added_ms,
                     load.upload_samples,
+                    m.up_mb == 0.0 && d.upload_ms == 0.0,
                 ),
             ] {
+                if skipped {
+                    continue;
+                }
                 let reading = match (ms, delta) {
                     (Some(value), Some(extra)) => format!("{value:.1} ms ({extra:+.1} ms, n={n})"),
                     _ => format!("Insufficient samples (n={n})"),
@@ -278,7 +489,32 @@ impl Insights {
             if let Some(direction) = self.largest_delay_increase {
                 rows.push(("Most added".into(), format!("{direction} (vs idle RTT)")));
             }
+            if let Some(resp) = &self.responsiveness {
+                if let (Some(grade), Some(added), Some(rpm)) =
+                    (resp.bufferbloat_grade, resp.max_added_ms, resp.rpm_working)
+                {
+                    rows.push((
+                        "Bufferbloat".into(),
+                        format!(
+                            "Grade {} (+{added:.1} ms) · {rpm} RPM ({})",
+                            grade.as_str(),
+                            resp.rating.as_str()
+                        ),
+                    ));
+                } else {
+                    rows.push((
+                        "Idle RPM".into(),
+                        format!("{} RPM ({})", resp.rpm_idle, resp.rating.as_str()),
+                    ));
+                }
+            }
         } else {
+            if let Some(resp) = &self.responsiveness {
+                rows.push((
+                    "Idle RPM".into(),
+                    format!("{} RPM ({})", resp.rpm_idle, resp.rating.as_str()),
+                ));
+            }
             rows.push(("Loaded RTT".into(), "Not measured".into()));
         }
         rows

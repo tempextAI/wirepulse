@@ -17,7 +17,7 @@ Rust does not guarantee a stable `.rlib` ABI across compiler versions or feature
 
 ## Verifying and linking the prebuilt library
 
-1. Download `opentui-term-abi-v1.3.0-<target>.tar.gz` (or `.zip` on Windows) and `SHA256SUMS.txt` from the matching WirePulse release.
+1. Download `opentui-term-abi-v1.4.0-<target>.tar.gz` (or `.zip` on Windows) and `SHA256SUMS.txt` from the matching WirePulse release.
 2. Verify the archive digest before extracting:
 
 ```sh
@@ -30,7 +30,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```sh
 mkdir -p vendor/opentui-term-abi
-tar -xzf opentui-term-abi-v1.3.0-aarch64-apple-darwin.tar.gz \
+tar -xzf opentui-term-abi-v1.4.0-aarch64-apple-darwin.tar.gz \
   -C vendor/opentui-term-abi --strip-components=1
 cargo build --release --locked
 ```
@@ -38,8 +38,8 @@ cargo build --release --locked
 Or extract anywhere and pass the extracted directory directly:
 
 ```sh
-tar -xzf opentui-term-abi-v1.3.0-aarch64-apple-darwin.tar.gz
-OPENTUI_TERM_ABI_DIR="$PWD/opentui-term-abi-v1.3.0-aarch64-apple-darwin" \
+tar -xzf opentui-term-abi-v1.4.0-aarch64-apple-darwin.tar.gz
+OPENTUI_TERM_ABI_DIR="$PWD/opentui-term-abi-v1.4.0-aarch64-apple-darwin" \
   cargo build --release --locked
 ```
 

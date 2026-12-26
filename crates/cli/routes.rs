@@ -1,7 +1,12 @@
-//! Local hints only. No IP lookup, background probe, or change of provider.
-use crate::{Result, options::Settings, report::json_line};
+//! Local hints by default; opt-in `--probe` ranks approved routes by tiny latency probes.
+use crate::{
+    Result,
+    options::{Options, Settings},
+    report::json_line,
+};
 use serde_json::json;
-use wirepulse_core::Route;
+use std::{process::ExitCode, time::Duration};
+use wirepulse_core::{Route, RouteLatencyGrant};
 #[cfg(feature = "tui")]
 use wirepulse_dashboard::{Endpoint, RouteMenu};
 
@@ -177,6 +182,130 @@ pub fn list(settings: &Settings, structured: bool) -> Result<()> {
         "* Selected. Preview: wirepulse run --route ID --dry-run --offline"
     )?;
     Ok(())
+}
+
+pub async fn probe_all(args: &Options, settings: &Settings) -> Result<ExitCode> {
+    // 1 warmup + 3 scored requests per route (matches wirepulse_engine::probe_route_latency).
+    const REQUESTS_PER_ROUTE: u64 = 4;
+    let routes = match args.route {
+        Some(only) => vec![only],
+        None => Route::ALL.to_vec(),
+    };
+    let effective_timeout = settings.timeout.min(Duration::from_secs(30));
+    if args.dry_run {
+        let preview_routes: Vec<_> = routes
+            .iter()
+            .map(|r| {
+                let bytes_per_req = u64::from(*r != Route::Cloudflare);
+                json!({
+                    "id": r.id(),
+                    "label": r.label(),
+                    "download_host": r.download_host(),
+                    "requests": REQUESTS_PER_ROUTE,
+                    "payload_bytes": bytes_per_req * REQUESTS_PER_ROUTE,
+                })
+            })
+            .collect();
+        let total_bytes: u64 = routes
+            .iter()
+            .map(|r| u64::from(*r != Route::Cloudflare) * REQUESTS_PER_ROUTE)
+            .sum();
+        if args.output.structured() {
+            json_line(&json!({
+                "ok": true,
+                "dry_run": true,
+                "probed": false,
+                "route_count": routes.len(),
+                "requests_per_route": REQUESTS_PER_ROUTE,
+                "total_requests": u64::try_from(routes.len()).unwrap_or(0) * REQUESTS_PER_ROUTE,
+                "total_payload_bytes": total_bytes,
+                "timeout_ms": effective_timeout.as_millis(),
+                "ip_family": settings.ip_family.as_str(),
+                "proxied": settings.transport.is_proxied(),
+                "routes": preview_routes,
+            }))?;
+        } else {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "Dry run: would send {REQUESTS_PER_ROUTE} tiny latency probes (1 warmup + 3 scored) to each of {} route(s) ({total_bytes} payload bytes total, excluding HTTP/TLS overhead).",
+                routes.len()
+            )?;
+            for r in &routes {
+                writeln!(
+                    out,
+                    "  {:<10} {:<18} {}",
+                    r.id(),
+                    r.label(),
+                    r.download_host()
+                )?;
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.offline {
+        return crate::denied(
+            args,
+            "Offline mode forbids route latency probes (use --dry-run to preview)",
+        );
+    }
+    let grant = RouteLatencyGrant::new(routes, effective_timeout)?
+        .with_ip_family(settings.ip_family)
+        .with_transport(settings.transport.clone());
+    let samples = tokio::select! {
+        res = grant.run() => res?,
+        stop = crate::wait_interrupt() => return Ok(ExitCode::from(stop?)),
+    };
+    let fastest = samples
+        .iter()
+        .find(|s| s.ok && s.median_ms.is_some())
+        .map(|s| s.id.as_str());
+    let any_ok = fastest.is_some();
+    if args.output.structured() {
+        crate::report::response(
+            &json!({
+                "ok": any_ok,
+                "probed": true,
+                "fastest": fastest,
+                "ip_family": settings.ip_family.as_str(),
+                "proxied": settings.transport.is_proxied(),
+                "routes": samples,
+            }),
+            u8::from(!any_ok),
+        )?;
+    } else {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "Route latency probe (sorted fastest first)")?;
+        for s in &samples {
+            let mark = if fastest == Some(s.id.as_str()) {
+                '*'
+            } else {
+                ' '
+            };
+            let reading = match s.median_ms {
+                Some(ms) => format!("{ms:>6.1} ms"),
+                None => format!("error ({})", s.error.as_deref().unwrap_or("failed")),
+            };
+            writeln!(
+                out,
+                "{mark} {:<10} {:<18} {:<14} {}",
+                s.id, s.label, reading, s.download_host
+            )?;
+        }
+        if let Some(best) = fastest {
+            writeln!(
+                out,
+                "* Fastest reachable route. Run: wirepulse run --route {best}"
+            )?;
+        }
+    }
+    Ok(if any_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 #[cfg(test)]

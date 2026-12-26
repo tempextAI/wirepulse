@@ -264,10 +264,41 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+/// Optional transfer direction for single-stream measurements.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TransferDirection {
+    #[default]
+    #[serde(rename = "both")]
+    Both,
+    #[serde(rename = "download")]
+    DownloadOnly,
+    #[serde(rename = "upload")]
+    UploadOnly,
+}
+
+impl TransferDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::DownloadOnly => "download",
+            Self::UploadOnly => "upload",
+        }
+    }
+
+    pub const fn includes_download(self) -> bool {
+        matches!(self, Self::Both | Self::DownloadOnly)
+    }
+
+    pub const fn includes_upload(self) -> bool {
+        matches!(self, Self::Both | Self::UploadOnly)
+    }
+}
+
 /// Optional per-run transport and correlation settings.
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
     pub ip_family: IpFamily,
+    pub direction: TransferDirection,
     pub transport: TransportConfig,
     pub events: Option<EventSink>,
     pub run_id: Option<String>,
@@ -293,6 +324,47 @@ pub async fn probe() -> Result<(), Error> {
 pub async fn probe_with_transport(transport: &TransportConfig) -> Result<(), Error> {
     let validated = transport.validate()?;
     probe_at_with_transport(Route::Cloudflare.download_origin(), &validated).await
+}
+
+/// Measure median latency (ms) to one approved route using one warmup plus
+/// three tiny probe requests (`0` bytes on Cloudflare, `1` byte on regional).
+pub async fn probe_route_latency(route: Route, options: &RunOptions) -> Result<f64, Error> {
+    let validated = options.transport.validate()?;
+    let origin = route.download_origin();
+    let url = if route == Route::Cloudflare {
+        format!("{origin}/__down?bytes=0")
+    } else {
+        format!("{origin}/100MB.bin")
+    };
+    let effective_proxy = validated.proxy_for_url(&url)?;
+    let proxied = effective_proxy.is_some();
+    let http =
+        client_for_transport_proxy(options.ip_family, &validated, effective_proxy.as_deref())?
+            .build()?;
+    let send_once = || {
+        let req = if route == Route::Cloudflare {
+            cloudflare_request(http.get(&url))
+        } else {
+            http.get(&url).header(header::RANGE, "bytes=0-0")
+        };
+        async move {
+            if route == Route::Cloudflare {
+                ping(req).await
+            } else {
+                regional_ping(req).await
+            }
+            .map_err(|err| map_proxied_error(err, proxied))
+        }
+    };
+    send_once().await?;
+    let mut times = [0.0; 3];
+    for sample in &mut times {
+        let start = Instant::now();
+        send_once().await?;
+        *sample = start.elapsed().as_secs_f64() * 1000.0;
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(times[1])
 }
 
 /// Measure median HTTP latency, mean absolute successive RTT variation and
@@ -661,7 +733,18 @@ async fn run_at_with_options(
     origins: Endpoints<'_>,
 ) -> Result<Measurement, Error> {
     let mut route = origins.primary;
-    let (down, up) = route.payload(size_mb)?;
+    let direction = options.direction;
+    let (raw_down, raw_up) = route.payload(size_mb)?;
+    let down = if direction.includes_download() {
+        raw_down
+    } else {
+        0
+    };
+    let up = if direction.includes_upload() {
+        raw_up
+    } else {
+        0
+    };
     let validated = options.transport.validate()?;
     let primary_origin = if route == Route::Cloudflare {
         origins.cloudflare
@@ -730,7 +813,17 @@ async fn run_at_with_options(
         && matches!(result, Err(Error::Http(403)))
     {
         route = FALLBACK;
-        let (down, up) = route.payload(size_mb)?;
+        let (raw_down, raw_up) = route.payload(size_mb)?;
+        let down = if direction.includes_download() {
+            raw_down
+        } else {
+            0
+        };
+        let up = if direction.includes_upload() {
+            raw_up
+        } else {
+            0
+        };
         transfers = transfers.retry();
         result = run
             .attempt(
@@ -1029,10 +1122,17 @@ impl Session<'_> {
         let up_bytes = usize::try_from(up).map_err(|_| Error::InvalidSize)? * MB;
         let (ping_ms, jitter_ms) = self.measure_latency(route, profile).await?;
         self.progress.send_modify(|p| p.ping_ms = Some(ping_ms));
-        let download_mbps = self
-            .measure_download(down, down_bytes, route, transfers)
-            .await?;
-        let upload_mbps = self.measure_upload(up, up_bytes, route, transfers).await?;
+        let download_mbps = if down_bytes > 0 {
+            self.measure_download(down, down_bytes, route, transfers)
+                .await?
+        } else {
+            0.0
+        };
+        let upload_mbps = if up_bytes > 0 {
+            self.measure_upload(up, up_bytes, route, transfers).await?
+        } else {
+            0.0
+        };
         self.progress.send_modify(|p| {
             p.phase = "done".into();
             p.status = "Measurement complete".into();
@@ -1060,7 +1160,7 @@ impl Session<'_> {
 mod loopback;
 
 #[cfg(test)]
-mod wave_a_tests {
+mod unit_tests {
     use super::*;
 
     #[test]
@@ -1227,5 +1327,20 @@ mod wave_a_tests {
             .map(|e| classify_reqwest_error(&e, false));
         assert!(matches!(direct_err, Some(Error::Connect)));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_route_latency_rejects_invalid_proxy_before_io() {
+        let bad_opts = RunOptions {
+            transport: TransportConfig {
+                proxy: ProxyMode::Explicit("socks5://127.0.0.1:1080".into()),
+                ..TransportConfig::default()
+            },
+            ..RunOptions::default()
+        };
+        assert!(matches!(
+            probe_route_latency(Route::Cloudflare, &bad_opts).await,
+            Err(Error::InvalidProxy(_))
+        ));
     }
 }

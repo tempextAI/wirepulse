@@ -724,3 +724,53 @@ fn filtered_history_and_prune_before_preserve_preferences_and_scrub_deleted_pii(
     assert_eq!(reopened.pref("theme")?.as_deref(), Some("nord"));
     Ok(())
 }
+
+#[test]
+fn directional_retry_diagnostics_accept_valid_upload_fallback_and_reject_tampered_download_only()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("directional.db");
+    History::open(&path)?;
+    let conn = Connection::open(&path)?;
+    let valid_up_fallback = serde_json::json!({
+        "download_ms": 0.0,
+        "upload_ms": 812.5,
+        "echo_bytes": 0,
+        "retry": true,
+        "prior_download_bytes": 0,
+        "prior_upload_bytes": 20_000_000,
+        "loaded": null
+    })
+    .to_string();
+    let tampered_down_retry = serde_json::json!({
+        "download_ms": 400.0,
+        "upload_ms": 0.0,
+        "echo_bytes": 0,
+        "retry": true,
+        "prior_download_bytes": 25_000_000,
+        "prior_upload_bytes": 10_000_000,
+        "loaded": null
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server,diagnostics) VALUES
+         ('2026-12-25 10:00', 18.0, 1.0, 0.0, 145.0, 0, 15, 'nbg1-speed.hetzner.com / speedtest.cesnet.cz', ?1),
+         ('2026-12-25 10:05', 18.0, 1.0, 480.0, 0.0, 25, 0, 'nbg1-speed.hetzner.com / speedtest.cesnet.cz', ?2)",
+        rusqlite::params![valid_up_fallback, tampered_down_retry],
+    )?;
+    drop(conn);
+
+    let (_, rows) = read(&path, 10, false)?;
+    assert_eq!(rows.len(), 2);
+    // Newest row is tampered download-only retry -> diagnostics rejected as None.
+    assert!(rows[0].data.diagnostics.is_none());
+    // Older row is valid upload-only fallback from Cloudflare 50MB (20MB up) to Nuremberg (15MB up).
+    let accepted = rows[1]
+        .data
+        .diagnostics
+        .as_ref()
+        .ok_or("valid upload-only fallback diagnostics rejected")?;
+    assert!(accepted.retry);
+    assert_eq!(accepted.prior_upload_bytes, 20_000_000);
+    Ok(())
+}

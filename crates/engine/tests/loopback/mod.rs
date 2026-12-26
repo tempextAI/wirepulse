@@ -3,7 +3,7 @@ mod loaded;
 
 use crate::{
     Endpoints, Error, ErrorClass, IpFamily, Mode, Profile, Progress, ProxyMode, Route, RunOptions,
-    Session, TransportConfig, client,
+    Session, TransferDirection, TransportConfig, client,
     events::EventEmitter,
     latency, measure_at, ping, probe_at, run_at_with_options, time_limit,
     transfer::{Transfers, read_body},
@@ -914,6 +914,7 @@ async fn http_step_events_and_utc_diagnostics_emit_on_loopback_run() -> TestResu
     };
     let options = RunOptions {
         ip_family: IpFamily::V4,
+        direction: TransferDirection::Both,
         transport: TransportConfig::default(),
         events: Some(ev_tx),
         run_id: Some("aabbccdd00112233".into()),
@@ -961,6 +962,7 @@ async fn http_step_events_and_utc_diagnostics_emit_on_loopback_run() -> TestResu
     let (tx2, _) = watch::channel(Progress::default());
     let proxied_opts = RunOptions {
         ip_family: IpFamily::V4,
+        direction: TransferDirection::Both,
         transport: TransportConfig {
             proxy: ProxyMode::Explicit(format!("http://127.0.0.1:{closed_port}")),
             ca_certs: Vec::new(),
@@ -982,5 +984,108 @@ async fn http_step_events_and_utc_diagnostics_emit_on_loopback_run() -> TestResu
     if let Err(err) = proxy_err {
         assert_eq!(err.class(), ErrorClass::Proxy);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directional_download_only_and_upload_only_skip_opposite_phase() -> TestResult {
+    // 1. Download-only performs latency + download, zero upload POSTs.
+    let fixture = Fixture::new().await?;
+    let (tx, _) = watch::channel(Progress::default());
+    let server = async {
+        let mut get = fixture.download(25_000_000).await?;
+        sleep(Duration::from_millis(20)).await;
+        get.data(25_000_000).await?;
+        Ok(())
+    };
+    let down_opts = RunOptions {
+        direction: TransferDirection::DownloadOnly,
+        ..RunOptions::default()
+    };
+    let down_only = exercise(
+        server,
+        run_at_with_options(25, true, Mode::Direct, down_opts, tx, fixture.endpoints()),
+    )
+    .await??;
+    assert_eq!((down_only.down_mb, down_only.up_mb), (25.0, 0.0));
+    assert!(down_only.download_mbps > 0.0);
+    assert_eq!(down_only.upload_mbps, 0.0);
+    let diag = down_only.diagnostics.as_ref().ok_or("missing diag")?;
+    assert!(diag.download_ms > 0.0);
+    assert_eq!(diag.upload_ms, 0.0);
+    assert!(fixture.no_requests().await?);
+
+    // 2. Upload-only performs latency + upload, zero bulk download GETs.
+    let fixture2 = Fixture::new().await?;
+    let (tx2, _) = watch::channel(Progress::default());
+    let server2 = async {
+        for _ in 0..5 {
+            fixture2.request(PING).await?.reply(200, "").await?;
+        }
+        let mut post = fixture2.request("POST /__up").await?;
+        post.read_payload(10_000_000).await?;
+        sleep(Duration::from_millis(20)).await;
+        post.reply(200, "ok").await?;
+        Ok(())
+    };
+    let up_opts = RunOptions {
+        direction: TransferDirection::UploadOnly,
+        ..RunOptions::default()
+    };
+    let up_only = exercise(
+        server2,
+        run_at_with_options(25, true, Mode::Direct, up_opts, tx2, fixture2.endpoints()),
+    )
+    .await??;
+    assert_eq!((up_only.down_mb, up_only.up_mb), (0.0, 10.0));
+    assert_eq!(up_only.download_mbps, 0.0);
+    assert!(up_only.upload_mbps > 0.0);
+    let diag2 = up_only.diagnostics.as_ref().ok_or("missing diag2")?;
+    assert_eq!(diag2.download_ms, 0.0);
+    assert!(diag2.upload_ms > 0.0);
+    assert!(fixture2.no_requests().await?);
+
+    // 3. Upload-only with Mode::Fallback retries on Nuremberg after HTTP 403 upload refusal.
+    let fixture3 = Fixture::new().await?;
+    let (tx3, _) = watch::channel(Progress::default());
+    let server3 = async {
+        for _ in 0..5 {
+            fixture3.request(PING).await?.reply(200, "").await?;
+        }
+        let mut refused = fixture3.request("POST /__up").await?;
+        refused.read_payload(20_000_000).await?;
+        refused.reply(403, "refused").await?;
+        fixture3.regional_pings().await?;
+        let mut retry_post = fixture3
+            .request("POST /librespeed/backend/empty.php")
+            .await?;
+        retry_post.read_payload(15_000_000).await?;
+        sleep(Duration::from_millis(20)).await;
+        retry_post.reply(200, "").await?;
+        Ok(())
+    };
+    let fallback_up = exercise(
+        server3,
+        run_at_with_options(
+            50,
+            true,
+            Mode::Fallback,
+            RunOptions {
+                direction: TransferDirection::UploadOnly,
+                ..RunOptions::default()
+            },
+            tx3,
+            fixture3.endpoints(),
+        ),
+    )
+    .await??;
+    assert_eq!((fallback_up.down_mb, fallback_up.up_mb), (0.0, 15.0));
+    let diag3 = fallback_up.diagnostics.as_ref().ok_or("missing diag3")?;
+    assert!(diag3.retry);
+    assert_eq!(diag3.prior_download_bytes, 0);
+    assert_eq!(diag3.prior_upload_bytes, 20_000_000);
+    assert_eq!(diag3.download_ms, 0.0);
+    assert!(diag3.upload_ms > 0.0);
+    assert!(fixture3.no_requests().await?);
     Ok(())
 }

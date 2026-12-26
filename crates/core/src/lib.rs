@@ -14,10 +14,11 @@ pub use wirepulse_engine::{
     MODEL_CATALOG_URL, Measurement, ModelCost, ModelSpec, ProbeErrorClass, ProbeOptions,
     ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, Profile, Progress,
     ProxyCaseConflict, ProxyMode, QosBand, QosInput, Route, RunOptions, StatusClass,
-    TransportConfig, TransportQos, TransportQosFactors, compute_transport_qos, fetch_model_catalog,
-    inspect_agent_env, inspect_dual_stack, new_run_id, now_utc_rfc3339_ms, parse_traceroute_output,
-    payload, probe, probe_with_transport, proxy_env_present, redact_hop_trace, redacted_proxy_url,
-    trace_hops, trim_idle_caches, validate_ip, validate_proxy_url,
+    TransferDirection, TransportConfig, TransportQos, TransportQosFactors, compute_transport_qos,
+    fetch_model_catalog, inspect_agent_env, inspect_dual_stack, new_run_id, now_utc_rfc3339_ms,
+    parse_traceroute_output, payload, probe, probe_with_transport, proxy_env_present,
+    redact_hop_trace, redacted_proxy_url, trace_hops, trim_idle_caches, validate_ip,
+    validate_proxy_url,
 };
 
 pub const NAME: &str = "WirePulse";
@@ -63,6 +64,7 @@ pub struct Grant {
     loaded_latency: bool,
     route: Route,
     ip_family: IpFamily,
+    direction: TransferDirection,
     transport: TransportConfig,
     events: Option<EventSink>,
     run_id: Option<String>,
@@ -101,6 +103,7 @@ impl Grant {
             loaded_latency: false,
             route,
             ip_family: IpFamily::Auto,
+            direction: TransferDirection::Both,
             transport: TransportConfig::default(),
             events: None,
             run_id: None,
@@ -111,6 +114,12 @@ impl Grant {
     /// Constrain measurement sockets to IPv4 or IPv6 when requested.
     pub fn with_ip_family(mut self, ip_family: IpFamily) -> Self {
         self.ip_family = ip_family;
+        self
+    }
+
+    /// Limit transfer phases to download-only, upload-only, or both (default).
+    pub fn with_direction(mut self, direction: TransferDirection) -> Self {
+        self.direction = direction;
         self
     }
 
@@ -144,6 +153,7 @@ impl Grant {
         progress.send_replace(Progress::default());
         let options = RunOptions {
             ip_family: self.ip_family,
+            direction: self.direction,
             transport: self.transport.clone(),
             events: self.events.clone(),
             run_id: self.run_id.clone(),
@@ -551,6 +561,288 @@ pub fn summarize_verification(
     out
 }
 
+/// Waveform-style bufferbloat grade computed from worst added latency under load.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BufferbloatGrade {
+    #[serde(rename = "A+")]
+    APlus,
+    A,
+    B,
+    C,
+    D,
+    F,
+}
+
+impl BufferbloatGrade {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::APlus => "A+",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::F => "F",
+        }
+    }
+
+    pub fn from_added_ms(added_ms: f64) -> Self {
+        if !added_ms.is_finite() {
+            return Self::F;
+        }
+        let clamped = added_ms.max(0.0);
+        if clamped <= 5.0 {
+            Self::APlus
+        } else if clamped <= 30.0 {
+            Self::A
+        } else if clamped <= 60.0 {
+            Self::B
+        } else if clamped <= 200.0 {
+            Self::C
+        } else if clamped <= 400.0 {
+            Self::D
+        } else {
+            Self::F
+        }
+    }
+}
+
+/// Apple `networkQuality`-style responsiveness tier derived from RPM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponsivenessRating {
+    High,
+    Medium,
+    Low,
+}
+
+impl ResponsivenessRating {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "High",
+            Self::Medium => "Medium",
+            Self::Low => "Low",
+        }
+    }
+
+    pub const fn from_rpm(rpm: u32) -> Self {
+        if rpm >= 1_000 {
+            Self::High
+        } else if rpm >= 400 {
+            Self::Medium
+        } else {
+            Self::Low
+        }
+    }
+}
+
+/// Deterministic RPM responsiveness and loaded-latency bufferbloat summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Responsiveness {
+    pub idle_rtt_ms: f64,
+    pub rpm_idle: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpm_download: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpm_upload: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpm_working: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_download_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_upload_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_added_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bufferbloat_grade: Option<BufferbloatGrade>,
+    pub rating: ResponsivenessRating,
+}
+
+fn rtt_to_rpm(rtt_ms: f64) -> Option<u32> {
+    if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        return None;
+    }
+    let effective = rtt_ms.max(0.1);
+    let raw = (60_000.0 / effective).round();
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    let capped = raw.min(600_000.0);
+    // Exact integer search avoids lossy float-to-int casts.
+    let (mut lo, mut hi) = (0u32, 600_000u32);
+    for _ in 0..20 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo).div_ceil(2);
+        if f64::from(mid) <= capped {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
+}
+
+fn round_tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// Compute RPM responsiveness and optional Waveform bufferbloat grade from idle
+/// and loaded round-trip times. Returns `None` when idle RTT is invalid.
+pub fn compute_responsiveness(
+    idle_rtt_ms: f64,
+    loaded_down_ms: Option<f64>,
+    loaded_up_ms: Option<f64>,
+) -> Option<Responsiveness> {
+    let rpm_idle = rtt_to_rpm(idle_rtt_ms)?;
+    let down = loaded_down_ms.filter(|v| v.is_finite() && *v > 0.0);
+    let up = loaded_up_ms.filter(|v| v.is_finite() && *v > 0.0);
+    let rpm_download = down.and_then(rtt_to_rpm);
+    let rpm_upload = up.and_then(rtt_to_rpm);
+    let rpm_working = match (rpm_download, rpm_upload) {
+        (Some(d), Some(u)) => Some(d.min(u)),
+        (Some(d), None) => Some(d),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    };
+    let added_download_ms = down.map(|v| round_tenth((v - idle_rtt_ms).max(0.0)));
+    let added_upload_ms = up.map(|v| round_tenth((v - idle_rtt_ms).max(0.0)));
+    let max_added_ms = match (added_download_ms, added_upload_ms) {
+        (Some(d), Some(u)) => Some(d.max(u)),
+        (Some(d), None) => Some(d),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    };
+    let bufferbloat_grade = max_added_ms.map(BufferbloatGrade::from_added_ms);
+    let rating = ResponsivenessRating::from_rpm(rpm_working.unwrap_or(rpm_idle));
+    Some(Responsiveness {
+        idle_rtt_ms: round_tenth(idle_rtt_ms),
+        rpm_idle,
+        rpm_download,
+        rpm_upload,
+        rpm_working,
+        added_download_ms,
+        added_upload_ms,
+        max_added_ms,
+        bufferbloat_grade,
+        rating,
+    })
+}
+
+/// Single-use grant authorizing one tiny latency probe per approved route.
+pub struct RouteLatencyGrant {
+    routes: Vec<Route>,
+    ip_family: IpFamily,
+    transport: TransportConfig,
+    deadline: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteLatencySample {
+    pub id: String,
+    pub label: String,
+    pub download_host: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RouteLatencyGrant {
+    pub fn new(routes: Vec<Route>, duration: Duration) -> Result<Self, String> {
+        if routes.is_empty() || routes.len() > Route::ALL.len() {
+            return Err("Route latency grant requires 1 to 7 approved routes".into());
+        }
+        if duration.is_zero() || duration > Duration::from_secs(30) {
+            return Err("Route latency grant outside the 1–30000 ms window".into());
+        }
+        Ok(Self {
+            routes,
+            ip_family: IpFamily::Auto,
+            transport: TransportConfig::default(),
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn with_ip_family(mut self, ip_family: IpFamily) -> Self {
+        self.ip_family = ip_family;
+        self
+    }
+
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub async fn run(self) -> Result<Vec<RouteLatencySample>, String> {
+        if self.deadline <= Instant::now() {
+            return Err("Route latency grant expired".into());
+        }
+        let options = RunOptions {
+            ip_family: self.ip_family,
+            direction: TransferDirection::Both,
+            transport: self.transport,
+            events: None,
+            run_id: None,
+        };
+        let mut results = Vec::with_capacity(self.routes.len());
+        for route in self.routes {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                results.push(RouteLatencySample {
+                    id: route.id().into(),
+                    label: route.label().into(),
+                    download_host: route.download_host().into(),
+                    ok: false,
+                    median_ms: None,
+                    error: Some("Route probe deadline expired".into()),
+                });
+                continue;
+            }
+            let per_route = remaining.min(Duration::from_secs(6));
+            let outcome = tokio::time::timeout(
+                per_route,
+                wirepulse_engine::probe_route_latency(route, &options),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(ms)) => results.push(RouteLatencySample {
+                    id: route.id().into(),
+                    label: route.label().into(),
+                    download_host: route.download_host().into(),
+                    ok: true,
+                    median_ms: Some(round_tenth(ms)),
+                    error: None,
+                }),
+                Ok(Err(err)) => results.push(RouteLatencySample {
+                    id: route.id().into(),
+                    label: route.label().into(),
+                    download_host: route.download_host().into(),
+                    ok: false,
+                    median_ms: None,
+                    error: Some(err.to_string()),
+                }),
+                Err(_elapsed) => results.push(RouteLatencySample {
+                    id: route.id().into(),
+                    label: route.label().into(),
+                    download_host: route.download_host().into(),
+                    ok: false,
+                    median_ms: None,
+                    error: Some("Timed out".into()),
+                }),
+            }
+        }
+        results.sort_by(|a, b| match (a.median_ms, b.median_ms) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
+        });
+        Ok(results)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,5 +1075,74 @@ mod tests {
             ..strict
         };
         assert!(!too_cheap.matches(&spec));
+    }
+
+    #[test]
+    fn responsiveness_computes_rpm_and_waveform_bufferbloat_grades() -> Result<(), String> {
+        assert!(compute_responsiveness(0.0, None, None).is_none());
+        assert!(compute_responsiveness(f64::NAN, None, None).is_none());
+        assert!(compute_responsiveness(-5.0, None, None).is_none());
+
+        let idle_only = compute_responsiveness(20.0, None, None).ok_or("idle")?;
+        assert_eq!(idle_only.rpm_idle, 3_000);
+        assert_eq!(idle_only.rpm_working, None);
+        assert_eq!(idle_only.bufferbloat_grade, None);
+        assert_eq!(idle_only.rating, ResponsivenessRating::High);
+
+        let a_plus = compute_responsiveness(15.0, Some(18.0), Some(19.5)).ok_or("a+")?;
+        assert_eq!(a_plus.bufferbloat_grade, Some(BufferbloatGrade::APlus));
+        assert_eq!(a_plus.max_added_ms, Some(4.5));
+        assert_eq!(a_plus.rpm_working, Some(3_077));
+        assert_eq!(a_plus.rating, ResponsivenessRating::High);
+
+        let grade_b = compute_responsiveness(20.0, Some(50.0), Some(75.0)).ok_or("b")?;
+        assert_eq!(grade_b.bufferbloat_grade, Some(BufferbloatGrade::B));
+        assert_eq!(grade_b.max_added_ms, Some(55.0));
+        assert_eq!(grade_b.rpm_working, Some(800));
+        assert_eq!(grade_b.rating, ResponsivenessRating::Medium);
+
+        let grade_f = compute_responsiveness(20.0, Some(120.0), Some(500.0)).ok_or("f")?;
+        assert_eq!(grade_f.bufferbloat_grade, Some(BufferbloatGrade::F));
+        assert_eq!(grade_f.rpm_working, Some(120));
+        assert_eq!(grade_f.rating, ResponsivenessRating::Low);
+
+        // NaN added_ms fails closed to F; extreme loaded RTT (> 120s) yields 0 RPM / Low.
+        assert_eq!(
+            BufferbloatGrade::from_added_ms(f64::NAN),
+            BufferbloatGrade::F
+        );
+        assert_eq!(
+            BufferbloatGrade::from_added_ms(f64::INFINITY),
+            BufferbloatGrade::F
+        );
+        let extreme = compute_responsiveness(20.0, Some(200_000.0), None).ok_or("extreme")?;
+        assert_eq!(extreme.rpm_working, Some(0));
+        assert_eq!(extreme.bufferbloat_grade, Some(BufferbloatGrade::F));
+        assert_eq!(extreme.rating, ResponsivenessRating::Low);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn route_latency_grant_and_grant_direction_enforce_bounds() -> Result<(), String> {
+        let g = Grant::new(25, true, false, Duration::from_secs(5))?
+            .with_direction(TransferDirection::DownloadOnly);
+        assert_eq!(g.direction, TransferDirection::DownloadOnly);
+        assert!(TransferDirection::DownloadOnly.includes_download());
+        assert!(!TransferDirection::DownloadOnly.includes_upload());
+        assert!(!TransferDirection::UploadOnly.includes_download());
+        assert!(TransferDirection::UploadOnly.includes_upload());
+
+        assert!(RouteLatencyGrant::new(vec![], Duration::from_secs(5)).is_err());
+        assert!(RouteLatencyGrant::new(vec![Route::Cloudflare], Duration::ZERO).is_err());
+        assert!(RouteLatencyGrant::new(vec![Route::Cloudflare], Duration::from_secs(31)).is_err());
+        let mut expired = RouteLatencyGrant::new(vec![Route::Cloudflare], Duration::from_secs(5))?
+            .with_ip_family(IpFamily::V4)
+            .with_transport(TransportConfig::default());
+        expired.deadline = Instant::now();
+        assert!(matches!(
+            expired.run().await,
+            Err(msg) if msg == "Route latency grant expired"
+        ));
+        Ok(())
     }
 }
