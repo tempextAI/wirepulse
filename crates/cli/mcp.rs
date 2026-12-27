@@ -2,9 +2,10 @@
 //!
 //! Defaults strictly to offline, read-only agent tools (`speed_routes`,
 //! `speed_history`, `speed_stats`, `speed_doctor`, `models_list`). Active
-//! network tools (`endpoint_probe`, `models_verify`, `models_refresh`) fail
-//! closed unless the operator explicitly starts `wirepulse mcp` with
-//! `--allow-probes` and/or `--allow-refresh` (and without `--offline`).
+//! network tools (`endpoint_probe`, `sse_probe`, `models_verify`,
+//! `models_refresh`) fail closed unless the operator explicitly starts
+//! `wirepulse mcp` with `--allow-probes` and/or `--allow-refresh` (and without
+//! `--offline`).
 
 use crate::{
     Result, history,
@@ -22,8 +23,8 @@ use std::{
     time::Duration,
 };
 use wirepulse_core::{
-    ModelFilter, ProbeGrant, ProbePolicy, VERSION, inspect_agent_env, inspect_dual_stack,
-    proxy_env_present,
+    DEFAULT_SSE_EVENTS, MAX_SSE_DURATION, MAX_SSE_EVENTS, ModelFilter, ProbeGrant, ProbePolicy,
+    ProbeTarget, SseGrant, VERSION, inspect_agent_env, inspect_dual_stack, proxy_env_present,
 };
 
 const MAX_MCP_LINE_BYTES: usize = 64 * 1024;
@@ -166,6 +167,23 @@ fn tool_definitions() -> Value {
                         "targets": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
                         "count": { "type": "integer", "minimum": 1, "maximum": 30 },
                         "hops": { "type": "boolean" },
+                        "privacy": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "sse_probe",
+                "description": "Measure credential-free Server-Sent Events cadence (time-to-first-event, inter-event jitter, compression, and reverse-proxy buffering) with zero event-body retention. Requires --allow-probes unless dry_run=true.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": false, "openWorldHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" },
+                        "max_events": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000 },
                         "privacy": { "type": "boolean" },
                         "dry_run": { "type": "boolean" }
                     }
@@ -464,11 +482,19 @@ async fn tool_models_refresh(
     Ok(summary)
 }
 
-async fn tool_endpoint_probe(
+enum EndpointProbePlan {
+    DryRun(Value),
+    Execute {
+        grant: Box<ProbeGrant>,
+        privacy: bool,
+    },
+}
+
+fn prepare_endpoint_probe(
     args: &Value,
     settings: &Settings,
     policy: McpPolicy,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<EndpointProbePlan, String> {
     let targets_raw = parse_targets(args.get("targets"))?;
     let mut preset = parse_preset(args.get("preset").and_then(Value::as_str))?;
     if targets_raw.is_empty() && preset.is_none() {
@@ -503,7 +529,7 @@ async fn tool_endpoint_probe(
     let targets =
         probe::resolve_targets(&probe_args, settings, probe_policy).map_err(|e| e.to_string())?;
     if dry_run {
-        return Ok(json!({
+        return Ok(EndpointProbePlan::DryRun(json!({
             "ok": true,
             "dry_run": true,
             "scope": "edge_transport_only",
@@ -511,7 +537,7 @@ async fn tool_endpoint_probe(
             "samples_per_target": count,
             "hops": hops,
             "targets": targets,
-        }));
+        })));
     }
     if policy.offline {
         return Err("Offline mode forbids endpoint_probe (pass dry_run=true to preview)".into());
@@ -527,11 +553,117 @@ async fn tool_endpoint_probe(
         .with_transport(settings.transport.clone())
         .with_privacy(privacy)
         .with_hops(hops);
-    let mut rep = grant.run().await?;
-    if privacy {
-        rep.redact();
+    Ok(EndpointProbePlan::Execute {
+        grant: Box::new(grant),
+        privacy,
+    })
+}
+
+async fn tool_endpoint_probe(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    match prepare_endpoint_probe(args, settings, policy)? {
+        EndpointProbePlan::DryRun(preview) => Ok(preview),
+        EndpointProbePlan::Execute { grant, privacy } => {
+            let mut rep = grant.run().await?;
+            if privacy {
+                rep.redact();
+            }
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
     }
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+}
+
+enum SseProbePlan {
+    DryRun(Value),
+    Execute { grant: Box<SseGrant> },
+}
+
+fn prepare_sse_probe(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<SseProbePlan, String> {
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "`url` must be a non-empty string".to_owned())?;
+    let max_events_raw = args
+        .get("max_events")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(DEFAULT_SSE_EVENTS));
+    let max_events = u16::try_from(max_events_raw)
+        .ok()
+        .filter(|v| (1..=MAX_SSE_EVENTS).contains(v))
+        .ok_or_else(|| format!("max_events must be between 1 and {MAX_SSE_EVENTS}"))?;
+    let timeout = match args.get("timeout_ms").and_then(Value::as_u64) {
+        Some(ms) if (1_000..=30_000).contains(&ms) => Duration::from_millis(ms),
+        Some(_) => return Err("timeout_ms must be between 1000 and 30000".into()),
+        None => settings.timeout.min(MAX_SSE_DURATION),
+    };
+    let privacy = settings.private
+        || args
+            .get("privacy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let probe_policy = ProbePolicy {
+        allow_local: policy.allow_local,
+        allow_insecure_http: policy.allow_insecure_http,
+    };
+    let target = ProbeTarget::parse(url, None, probe_policy)?;
+    if dry_run {
+        return Ok(SseProbePlan::DryRun(json!({
+            "ok": true,
+            "dry_run": true,
+            "scope": "sse_cadence_only",
+            "retains_event_bodies": false,
+            "url": if privacy { Value::Null } else { Value::String(target.url) },
+            "host": if privacy { Value::Null } else { Value::String(target.host) },
+            "max_events": max_events,
+            "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(30_000),
+        })));
+    }
+    if policy.offline {
+        return Err("Offline mode forbids sse_probe (pass dry_run=true to preview)".into());
+    }
+    if !policy.allow_probes {
+        return Err(
+            "sse_probe is disabled by default; start `wirepulse mcp --allow-probes` to permit SSE cadence probes"
+                .into(),
+        );
+    }
+    let grant = SseGrant::new(
+        target,
+        max_events,
+        settings.ip_family,
+        probe_policy,
+        timeout,
+    )?
+    .with_transport(settings.transport.clone())
+    .with_privacy(privacy);
+    Ok(SseProbePlan::Execute {
+        grant: Box::new(grant),
+    })
+}
+
+async fn tool_sse_probe(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    match prepare_sse_probe(args, settings, policy)? {
+        SseProbePlan::DryRun(preview) => Ok(preview),
+        SseProbePlan::Execute { grant } => {
+            let rep = grant.run().await?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+    }
 }
 
 async fn tool_models_verify(
@@ -568,6 +700,7 @@ async fn tool_models_verify(
         refresh,
         allow_local: policy.allow_local,
         allow_insecure_http: policy.allow_insecure_http,
+        traceparent: None,
     };
     if dry_run {
         return models_cmd::verify_dry_run_payload(&req, settings, probe_policy)
@@ -620,6 +753,7 @@ async fn dispatch_tool(
         }
         "models_refresh" => tool_models_refresh(arguments, settings, policy).await,
         "endpoint_probe" => tool_endpoint_probe(arguments, settings, policy).await,
+        "sse_probe" => tool_sse_probe(arguments, settings, policy).await,
         "models_verify" => tool_models_verify(arguments, settings, policy).await,
         other => Err(format!("Unknown MCP tool `{other}`")),
     };
@@ -734,8 +868,8 @@ pub async fn run(args: &Options, settings: &Settings, cmd: &McpCommand) -> Resul
         no_save: args.no_save,
         allow_probes: cmd.allow_probes,
         allow_refresh: cmd.allow_refresh,
-        allow_local: cmd.allow_local,
-        allow_insecure_http: cmd.allow_insecure_http,
+        allow_local: args.allow_local,
+        allow_insecure_http: args.allow_insecure_http,
     };
     let mut reader = BufReader::new(io::stdin());
     let mut line_buf = Vec::with_capacity(4096);
@@ -782,4 +916,87 @@ pub async fn run(args: &Options, settings: &Settings, cmd: &McpCommand) -> Resul
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn prepare_endpoint_probe_rejects_offline_and_disabled_probes() -> Result<()> {
+        let args = Options::try_parse_from(["wirepulse", "--offline"])?;
+        let settings = Settings::load_without_prefs(&args)?;
+        let offline_policy = McpPolicy {
+            offline: true,
+            no_save: false,
+            allow_probes: true,
+            allow_refresh: false,
+            allow_local: false,
+            allow_insecure_http: false,
+        };
+        assert!(prepare_endpoint_probe(&json!({}), &settings, offline_policy).is_err());
+
+        let disabled_policy = McpPolicy {
+            offline: false,
+            allow_probes: false,
+            ..offline_policy
+        };
+        assert!(prepare_endpoint_probe(&json!({}), &settings, disabled_policy).is_err());
+
+        let preview = prepare_endpoint_probe(&json!({"dry_run": true}), &settings, disabled_policy)
+            .map_err(|e| format!("dry_run failed: {e}"))?;
+        assert!(matches!(preview, EndpointProbePlan::DryRun(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn tools_list_includes_sse_probe_and_gates_offline_and_probes() -> Result<()> {
+        let list = tool_definitions();
+        let tools = list
+            .get("tools")
+            .and_then(Value::as_array)
+            .ok_or("tools array missing")?;
+        assert_eq!(tools.len(), 9);
+        assert!(
+            tools
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("sse_probe"))
+        );
+
+        let args = Options::try_parse_from(["wirepulse", "--offline", "--privacy"])?;
+        let settings = Settings::load_without_prefs(&args)?;
+        let disabled_policy = McpPolicy {
+            offline: false,
+            no_save: false,
+            allow_probes: false,
+            allow_refresh: false,
+            allow_local: false,
+            allow_insecure_http: false,
+        };
+        assert!(
+            prepare_sse_probe(
+                &json!({"url": "https://api.example.com/v1/stream"}),
+                &settings,
+                disabled_policy
+            )
+            .is_err()
+        );
+        let preview = prepare_sse_probe(
+            &json!({"url": "https://api.example.com/v1/stream", "dry_run": true, "privacy": false}),
+            &settings,
+            disabled_policy,
+        )
+        .map_err(|e| format!("sse dry_run failed: {e}"))?;
+        match preview {
+            SseProbePlan::DryRun(val) => {
+                assert_eq!(val.get("ok").and_then(Value::as_bool), Some(true));
+                // Operator --privacy is a floor even if caller passes privacy: false.
+                assert!(val.get("url").is_some_and(Value::is_null));
+                assert!(val.get("host").is_some_and(Value::is_null));
+            }
+            SseProbePlan::Execute { .. } => return Err("expected DryRun preview".into()),
+        }
+        Ok(())
+    }
 }

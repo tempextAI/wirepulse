@@ -1,10 +1,11 @@
 use crate::{
-    IpFamily, Route, client_for_transport_proxy,
+    IpFamily, Route, attach_traceparent, client_for_transport_proxy,
     events::{EventEmitter, StepRecord},
     map_proxied_error, ping,
     transport::ValidatedTransport,
 };
 use reqwest::Client;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -21,6 +22,8 @@ pub(super) struct Probes {
     client: Option<Client>,
     url: String,
     proxied: bool,
+    is_peer: bool,
+    traceparent: Option<String>,
     events: EventEmitter,
 }
 
@@ -32,23 +35,59 @@ impl Probes {
             IpFamily::Auto,
             &ValidatedTransport::default(),
             None,
+            None,
             EventEmitter::new(None, None, true, false),
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_transport(
         origin: &str,
         ip_family: IpFamily,
         transport: &ValidatedTransport,
         effective_proxy: Option<&str>,
+        traceparent: Option<String>,
         events: EventEmitter,
     ) -> Self {
+        Self::new_for_endpoint(
+            origin,
+            false,
+            None,
+            ip_family,
+            transport,
+            effective_proxy,
+            traceparent,
+            events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_endpoint(
+        origin: &str,
+        is_peer: bool,
+        pinned: Option<(&str, SocketAddr)>,
+        ip_family: IpFamily,
+        transport: &ValidatedTransport,
+        effective_proxy: Option<&str>,
+        traceparent: Option<String>,
+        events: EventEmitter,
+    ) -> Self {
+        let client = client_for_transport_proxy(ip_family, transport, effective_proxy)
+            .ok()
+            .and_then(|mut b| {
+                if effective_proxy.is_none()
+                    && let Some((host, addr)) = pinned
+                {
+                    b = b.resolve(host, addr);
+                }
+                b.build().ok()
+            });
         Self {
-            client: client_for_transport_proxy(ip_family, transport, effective_proxy)
-                .ok()
-                .and_then(|b| b.build().ok()),
+            client,
             url: format!("{origin}/__down?bytes=0"),
             proxied: effective_proxy.is_some(),
+            is_peer,
+            traceparent,
             events,
         }
     }
@@ -74,6 +113,8 @@ impl Probes {
                     http,
                     &self.url,
                     self.proxied,
+                    self.is_peer,
+                    self.traceparent.as_deref(),
                     &mut samples,
                     position,
                     bytes,
@@ -98,17 +139,24 @@ impl Probes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect(
     http: &Client,
     url: &str,
     proxied: bool,
+    is_peer: bool,
+    traceparent: Option<&str>,
     samples: &mut Vec<f64>,
     mut position: watch::Receiver<Position>,
     bytes: usize,
     events: &EventEmitter,
 ) -> Result<(), crate::Error> {
     let mut previous = 0;
-    let host = Route::Cloudflare.download_host();
+    let host = if is_peer {
+        "peer"
+    } else {
+        Route::Cloudflare.download_host()
+    };
     for index in 0..MAX_LOADED_PROBES_PER_DIRECTION {
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -125,7 +173,12 @@ async fn collect(
         if before.closed || before.bytes >= bytes {
             break;
         }
-        let request = crate::cloudflare_request(http.get(url));
+        let base_req = if is_peer {
+            http.get(url)
+        } else {
+            crate::cloudflare_request(http.get(url))
+        };
+        let request = attach_traceparent(base_req, traceparent);
         let start = Instant::now();
         match ping(request)
             .await
@@ -199,6 +252,8 @@ mod tests {
             &http,
             "/missing-origin",
             false,
+            false,
+            None,
             &mut samples,
             position,
             2,

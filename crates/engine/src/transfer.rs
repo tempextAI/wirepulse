@@ -5,8 +5,24 @@ use crate::{
     transport::ValidatedTransport,
 };
 use reqwest::{Body, RequestBuilder, Response, StatusCode, header};
+use std::net::SocketAddr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+pub const MAX_STREAMS: u8 = 8;
+
+/// Split a fixed payload budget across `1..=MAX_STREAMS` streams without ever
+/// increasing total transferred bytes (`sum == total_bytes`).
+pub(super) fn split_budget(total_bytes: usize, streams: u8) -> Vec<usize> {
+    let n = usize::from(streams.clamp(1, MAX_STREAMS)).min(total_bytes.max(1));
+    let base = total_bytes / n;
+    let rem = total_bytes % n;
+    (0..n).map(|i| base + usize::from(i < rem)).collect()
+}
 
 const MIN_DOWNLOAD_SAMPLE: Duration = Duration::from_millis(50);
 // Upload progress reads blocks queued into the transport buffer; a wider
@@ -26,11 +42,19 @@ pub(super) fn has_only_identity_encoding(headers: &header::HeaderMap) -> bool {
 }
 
 pub(super) fn valid_byte_range(headers: &header::HeaderMap, bytes: usize) -> bool {
-    let Some(last) = bytes.checked_sub(1) else {
+    valid_byte_range_at(headers, 0, bytes)
+}
+
+pub(super) fn valid_byte_range_at(headers: &header::HeaderMap, start: usize, bytes: usize) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let Some(last) = start.checked_add(bytes).and_then(|end| end.checked_sub(1)) else {
         return false;
     };
     let mut ranges = headers.get_all(header::CONTENT_RANGE).iter();
-    let prefix = format!("bytes 0-{last}/");
+    let prefix = format!("bytes {start}-{last}/");
+    let total_needed = start.saturating_add(bytes);
     let valid = ranges
         .next()
         .and_then(|v| v.to_str().ok())
@@ -38,7 +62,9 @@ pub(super) fn valid_byte_range(headers: &header::HeaderMap, bytes: usize) -> boo
         .is_some_and(|size| {
             !size.is_empty()
                 && size.bytes().all(|b| b.is_ascii_digit())
-                && size.parse::<u64>().is_ok_and(|n| n >= count_u64(bytes))
+                && size
+                    .parse::<u64>()
+                    .is_ok_and(|n| n >= count_u64(total_needed))
         });
     valid && ranges.next().is_none()
 }
@@ -97,6 +123,7 @@ impl Transfers {
             IpFamily::Auto,
             &ValidatedTransport::default(),
             None,
+            None,
             EventEmitter::new(None, None, true, false),
         )
     }
@@ -106,14 +133,41 @@ impl Transfers {
         ip_family: IpFamily,
         transport: &ValidatedTransport,
         effective_proxy: Option<&str>,
+        traceparent: Option<String>,
+        events: EventEmitter,
+    ) -> Self {
+        Self::with_probes_for_endpoint(
+            origin,
+            false,
+            None,
+            ip_family,
+            transport,
+            effective_proxy,
+            traceparent,
+            events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_probes_for_endpoint(
+        origin: &str,
+        is_peer: bool,
+        pinned: Option<(&str, SocketAddr)>,
+        ip_family: IpFamily,
+        transport: &ValidatedTransport,
+        effective_proxy: Option<&str>,
+        traceparent: Option<String>,
         events: EventEmitter,
     ) -> Self {
         Self {
-            probes: Some(Probes::new_with_transport(
+            probes: Some(Probes::new_for_endpoint(
                 origin,
+                is_peer,
+                pinned,
                 ip_family,
                 transport,
                 effective_proxy,
+                traceparent,
                 events,
             )),
             diagnostics: Diagnostics {
@@ -223,6 +277,201 @@ impl Transfers {
         const MAX_UPLOAD_REPLY: usize = 64 * 1024;
         self.diagnostics.echo_bytes =
             count_u64(read_body(&mut response, MAX_UPLOAD_REPLY, |_, _| {}).await?);
+        if let Some(loaded) = &mut self.diagnostics.loaded {
+            loaded.upload_ms = median;
+            loaded.upload_samples = samples;
+        }
+        Ok(meter.finish(acknowledged, &mut self.diagnostics.upload_ms))
+    }
+
+    pub async fn download_multi(
+        &mut self,
+        streams: Vec<(RequestBuilder, usize, usize)>,
+        total_bytes: usize,
+        ranged: bool,
+        progress: &watch::Sender<Progress>,
+    ) -> Result<f64, Error> {
+        let mut meter = Meter::new(progress, total_bytes, false);
+        let shared = Arc::new(AtomicUsize::new(0));
+        let (pos_tx, pos_rx) = watch::channel(Position::default());
+        let tasks = streams.into_iter().map(|(request, start, len)| {
+            let shared = Arc::clone(&shared);
+            let pos_tx = pos_tx.clone();
+            async move {
+                let mut response = request.send().await?;
+                match response.status() {
+                    StatusCode::OK if !ranged => {}
+                    StatusCode::PARTIAL_CONTENT if ranged => {
+                        if !valid_byte_range_at(response.headers(), start, len) {
+                            return Err(Error::InvalidDownload);
+                        }
+                    }
+                    status if ranged && status.is_success() => return Err(Error::InvalidDownload),
+                    status => return Err(Error::Http(status.as_u16())),
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|n| n != count_u64(len))
+                    || !has_only_identity_encoding(response.headers())
+                {
+                    return Err(Error::InvalidDownload);
+                }
+                let received = read_body(&mut response, len, |chunk, _| {
+                    let total = shared.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                    pos_tx.send_replace(Position {
+                        bytes: total,
+                        closed: false,
+                    });
+                })
+                .await?;
+                if received != len {
+                    return Err(Error::InvalidDownload);
+                }
+                Ok::<usize, Error>(received)
+            }
+        });
+        let mut meter_rx = pos_rx.clone();
+        let join_fut = async {
+            let mut join = std::pin::pin!(futures_util::future::try_join_all(tasks));
+            let mut watching = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut join => break res,
+                    changed = meter_rx.changed(), if watching => {
+                        if changed.is_ok() {
+                            meter.record(meter_rx.borrow_and_update().bytes);
+                        } else {
+                            watching = false;
+                        }
+                    }
+                }
+            }
+        };
+        let outcome = if let (Some(probes), Some(loaded)) =
+            (&mut self.probes, &mut self.diagnostics.loaded)
+        {
+            let (res, median, samples) = probes.during(join_fut, pos_rx, total_bytes).await;
+            loaded.download_ms = median;
+            loaded.download_samples = samples;
+            res
+        } else {
+            drop(pos_rx);
+            join_fut.await
+        };
+        let parts = outcome?;
+        let sum: usize = parts.into_iter().sum();
+        if sum != total_bytes {
+            return Err(Error::InvalidDownload);
+        }
+        self.downloaded = count_u64(sum);
+        Ok(meter.finish(Instant::now(), &mut self.diagnostics.download_ms))
+    }
+
+    pub async fn upload_multi(
+        &mut self,
+        streams: Vec<(RequestBuilder, usize)>,
+        total_bytes: usize,
+        progress: &watch::Sender<Progress>,
+    ) -> Result<f64, Error> {
+        const MAX_UPLOAD_REPLY: usize = 64 * 1024;
+        let mut meter = Meter::new(progress, total_bytes, true);
+        let shared = Arc::new(AtomicUsize::new(0));
+        let (pos_tx, pos_rx) = watch::channel(Position::default());
+        let tasks = streams.into_iter().map(|(request, len)| {
+            let shared = Arc::clone(&shared);
+            let pos_tx = pos_tx.clone();
+            async move {
+                let (post, accounting, mut counter) = upload_request(request, len);
+                let send = post.send();
+                tokio::pin!(send);
+                let stall = tokio::time::sleep(STALL_TIMEOUT);
+                tokio::pin!(stall);
+                let mut prev = 0usize;
+                let mut watching = true;
+                let response = loop {
+                    tokio::select! {
+                        res = &mut send => break res.map_err(Error::from),
+                        () = &mut stall => break Err(Error::Timeout),
+                        upd = counter.changed(), if watching => {
+                            if upd.is_err() {
+                                watching = false;
+                            } else {
+                                let cur = counter.borrow_and_update().bytes;
+                                let delta = cur.saturating_sub(prev);
+                                prev = cur;
+                                if delta > 0 {
+                                    let total = shared.fetch_add(delta, Ordering::Relaxed) + delta;
+                                    pos_tx.send_replace(Position { bytes: total, closed: false });
+                                    stall.as_mut().reset(tokio::time::Instant::now() + STALL_TIMEOUT);
+                                }
+                            }
+                        }
+                    }
+                };
+                let generated = accounting.close();
+                let final_delta = generated.saturating_sub(prev);
+                if final_delta > 0 {
+                    let total = shared.fetch_add(final_delta, Ordering::Relaxed) + final_delta;
+                    pos_tx.send_replace(Position {
+                        bytes: total,
+                        closed: false,
+                    });
+                }
+                let mut resp = response?;
+                if !resp.status().is_success() {
+                    return Err(Error::Http(resp.status().as_u16()));
+                }
+                if generated != len {
+                    return Err(Error::IncompleteUpload);
+                }
+                let echo = read_body(&mut resp, MAX_UPLOAD_REPLY, |_, _| {}).await?;
+                Ok::<(usize, usize), Error>((generated, echo))
+            }
+        });
+        let mut meter_rx = pos_rx.clone();
+        let join_fut = async {
+            let mut join = std::pin::pin!(futures_util::future::try_join_all(tasks));
+            let mut watching = true;
+            let res = loop {
+                tokio::select! {
+                    biased;
+                    res = &mut join => break res,
+                    changed = meter_rx.changed(), if watching => {
+                        if changed.is_ok() {
+                            meter.record(meter_rx.borrow_and_update().bytes);
+                        } else {
+                            watching = false;
+                        }
+                    }
+                }
+            };
+            let acknowledged = Instant::now();
+            (res, acknowledged)
+        };
+        let ((res, acknowledged), median, samples) = if let Some(probes) = &mut self.probes {
+            probes.during(join_fut, pos_rx, total_bytes).await
+        } else {
+            drop(pos_rx);
+            (join_fut.await, None, 0)
+        };
+        let parts = match res {
+            Ok(p) => p,
+            Err(err) => {
+                self.generated = count_u64(shared.load(Ordering::Relaxed));
+                return Err(err);
+            }
+        };
+        let mut total_gen = 0usize;
+        let mut total_echo = 0u64;
+        for (g, e) in parts {
+            total_gen = total_gen.saturating_add(g);
+            total_echo = total_echo.saturating_add(count_u64(e));
+        }
+        if total_gen != total_bytes {
+            return Err(Error::IncompleteUpload);
+        }
+        self.diagnostics.echo_bytes = total_echo;
         if let Some(loaded) = &mut self.diagnostics.loaded {
             loaded.upload_ms = median;
             loaded.upload_samples = samples;
@@ -601,6 +850,40 @@ mod tests {
                 "expected invalid IpFamily token {invalid} to fail"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_stream_download_and_upload_reject_invalid_origin_and_split_budget_exactly()
+    -> Result<(), Error> {
+        assert_eq!(
+            split_budget(25_000_000, 4).iter().sum::<usize>(),
+            25_000_000
+        );
+        assert_eq!(
+            split_budget(25_000_000, 3),
+            vec![8_333_334, 8_333_333, 8_333_333]
+        );
+        assert_eq!(
+            split_budget(100, MAX_STREAMS + 4).len(),
+            usize::from(MAX_STREAMS)
+        );
+
+        let http = crate::client().build()?;
+        let (tx, _) = watch::channel(Progress::default());
+        let mut transfers = Transfers::default();
+        assert!(matches!(
+            transfers
+                .download_multi(vec![(http.get("/missing-origin"), 0, 16)], 16, false, &tx)
+                .await,
+            Err(Error::Transport)
+        ));
+        assert!(matches!(
+            transfers
+                .upload_multi(vec![(http.post("/missing-origin"), 16)], 16, &tx)
+                .await,
+            Err(Error::Transport)
+        ));
         Ok(())
     }
 }

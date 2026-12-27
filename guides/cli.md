@@ -8,9 +8,14 @@ Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with n
 | `routes [--probe]` | List destinations, upload limits, and a local time-zone suggestion without sending any network probe. Add `--probe` to opt in to tiny 0/1-byte latency probes across all 7 approved routes ranked fastest first (supports `--route ID`, `--dry-run`, and exits `3` under `--offline`). |
 | `--route ID` | Select a fixed endpoint (`cloudflare`, `hil`, `ash`, `nbg1`, `fsn1`, `hel1`, `sin`) for a session, or filter `history` by route ID. Regional routes cannot be combined with `--fallback`. |
 | `--ipv4`, `--ipv6` | Constrain measurement sockets to IPv4 or IPv6 (mutually exclusive). |
-| `--dry-run` | Preview the planned payload, IP family, retry policy, echo cap, and loaded-latency probe budget without sending traffic or writing files. |
-| `--loaded-latency` | Probe HTTP latency during transfers on direct Cloudflare runs without `--fallback` (at most 10 zero-byte probes per direction) and compute Apple `networkQuality`-style RPM responsiveness plus Waveform bufferbloat grading (`A+`–`F`). |
+| `--dry-run` | Preview the planned payload, stream count, IP family, retry policy, echo cap, and loaded-latency probe budget without sending traffic or writing files. |
+| `--loaded-latency` | Probe HTTP latency during transfers on direct Cloudflare or `--peer` runs without `--fallback` (at most 10 zero-byte probes per direction) and compute Apple `networkQuality`-style RPM responsiveness plus Waveform bufferbloat grading (`A+`–`F`). |
 | `--download-only`, `--upload-only` | Limit a one-shot run to latency plus download only or latency plus upload only (mutually exclusive). |
+| `--streams N` | Split the fixed download and upload payload budgets across `1–8` parallel HTTP transfers on one-shot runs (default `1`). |
+| `--peer URL` | Measure against an explicit `peer serve` origin instead of Cloudflare or regional routes (requires `--allow-local` / `--allow-insecure-http` for local HTTP peers; conflicts with `--route` and `--fallback`). |
+| `peer serve` | Start a foreground, TTL-bounded HTTP/1.1 speed and SSE peer (`--bind 127.0.0.1:0`, `--allow-lan`, `--ttl-secs 10..=600`, `--max-requests 1..=200`; supports `--dry-run`, exits `3` under `--offline`). |
+| `sse URL` | Measure credential-free SSE time-to-first-event, inter-event gaps, compression, and reverse-proxy buffering (`--max-events 1..=200`, zero event-body retention, supports `--dry-run` and `--prometheus`). |
+| `--traceparent VALUE`, `--trace-file PATH` | Opt in to W3C Trace Context (`00-<32hex>-<16hex>-<2hex>`) on outgoing requests and write an atomic `0600` JSON trace artifact (auto-generates a valid header if only `--trace-file` is passed; exits `3` under `--no-save`). |
 | `--watch SECS`, `--iterations N` | Repeat a one-shot run every `10–3600` seconds for `1–100` iterations (default `3`, never infinite), with interruptible sleep and a watch summary. |
 | `--history [N]`, `history [N]` | Show the latest `N` saved runs (default 20, `0` for all). Combine with `--since`, `--until`, `--route`, `--offset`, and `--csv --csv-full`. |
 | `history [N] stats [--limit N]` | Compute offline `min`, `p50`, `p95`, `max`, `mean`, `stddev`, and per-route statistics over matching saved runs (`--privacy` omits route names; supports `--json` and `--csv`). |
@@ -25,7 +30,7 @@ Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with n
 | `--proxy URL`, `--use-env-proxy` | Opt into an explicit `http://`/`https://` proxy or ambient `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` variables (strict `.no_proxy()` remains the default). Proxied runs are marked `proxied: true` and excluded from direct history baselines. |
 | `--ca-cert PATH`, `--use-env-ca` | Add up to 8 PEM root CA bundles (`4 MiB` each) or honor `SSL_CERT_FILE`/`CURL_CA_BUNDLE` additively. Certificate verification is never disabled. |
 | `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, `--max-loaded-delta` | Assert CI/SLA thresholds on one-shot runs or the latest matching history row. Exits `1` on breach. |
-| `--simple`, `--json`, `--ndjson`, `--csv` | Select one-shot output format, or export saved history when paired with `history` / `--history`. |
+| `--simple`, `--json`, `--ndjson`, `--csv`, `--prometheus` | Select one-shot output format (`--prometheus` / `--format prometheus` emits zero-dependency OpenMetrics text on `run`, `history stats`, `probe`, and `sse`, honoring `--privacy`), or export saved history when paired with `history` / `--history`. |
 | `--format pretty` | Human-readable one-shot report. Use `--format tui` to require dashboard mode. |
 | `--doctor`, `doctor` | Check SQLite storage and terminal support. Add `--offline` to skip Cloudflare's zero-byte reachability probe, `--agent-env` to audit proxy env conflicts/`NO_PROXY` loopback coverage/CA bundles without outbound traffic, `--dual-stack` for local IPv4/IPv6/VPN inspection, and `--loopback-port PORT` for `127.0.0.1` vs `::1` listener parity. |
 | `--save` | Automatically save completed results (and dashboard preference changes) for this invocation only. |

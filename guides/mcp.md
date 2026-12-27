@@ -33,6 +33,7 @@ Protocol versions supported: `2025-11-25` (default), `2025-06-18`, `2025-03-26`,
 | `models_list` | No | None | `provider`, `query`, `min_context`, `max_input_cost`, `reasoning`, `tools`, `structured`, `open_weights`, `limit` |
 | `models_refresh` | Yes | `--allow-refresh` | `dry_run` (`true` works offline without opt-in) |
 | `endpoint_probe` | Yes | `--allow-probes` | `preset` (`ai` or `dev`), `targets`, `count` (`1..=30`), `hops`, `privacy`, `dry_run` |
+| `sse_probe` | Yes | `--allow-probes` | `url`, `max_events` (`1..=200`), `timeout_ms`, `privacy`, `dry_run` |
 | `models_verify` | Yes | `--allow-probes` (+ `--allow-refresh` if `refresh: true`) | `preset`, `targets`, filter fields, `count`, `hops`, `refresh`, `dry_run` |
 
 ## Client configuration examples

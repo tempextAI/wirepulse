@@ -268,13 +268,17 @@ impl HistoryStats {
         if !private {
             let mut groups: BTreeMap<&'static str, Vec<&Run>> = BTreeMap::new();
             for row in rows {
-                let id = hosts(&row.data)
-                    .and_then(|(down, up)| {
-                        Route::ALL
-                            .into_iter()
-                            .find(|r| r.download_host() == down && r.upload_host() == up)
-                    })
-                    .map_or("unknown", Route::id);
+                let id = if row.data.profile.server == "peer" {
+                    "peer"
+                } else {
+                    hosts(&row.data)
+                        .and_then(|(down, up)| {
+                            Route::ALL
+                                .into_iter()
+                                .find(|r| r.download_host() == down && r.upload_host() == up)
+                        })
+                        .map_or("unknown", Route::id)
+                };
                 groups.entry(id).or_default().push(row);
             }
             for (route, group) in groups {
@@ -458,6 +462,12 @@ impl Insights {
         }
         if let Some(total) = self.accounted_mb {
             rows.push(("Accounted".into(), format!("{total:.3} MB excl. overhead")));
+        }
+        if let Some(streams) = d.streams.filter(|s| *s > 1) {
+            rows.push(("Streams".into(), format!("{streams} parallel")));
+        }
+        if let Some(trace_id) = d.trace_id.as_deref() {
+            rows.push(("Trace ID".into(), trace_id.into()));
         }
         if let Some(load) = &d.loaded {
             rows.push(("Idle RTT".into(), format!("{:.1} ms", m.ping_ms)));

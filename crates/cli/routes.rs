@@ -3,6 +3,7 @@ use crate::{
     Result,
     options::{Options, Settings},
     report::json_line,
+    trace_file,
 };
 use serde_json::json;
 use std::{process::ExitCode, time::Duration};
@@ -250,13 +251,23 @@ pub async fn probe_all(args: &Options, settings: &Settings) -> Result<ExitCode> 
             "Offline mode forbids route latency probes (use --dry-run to preview)",
         );
     }
-    let grant = RouteLatencyGrant::new(routes, effective_timeout)?
+    if args.no_save && args.trace_file.is_some() {
+        return crate::denied(args, "--no-save forbids writing --trace-file");
+    }
+    let traceparent = trace_file::resolve_traceparent(args)?;
+    let mut grant = RouteLatencyGrant::new(routes, effective_timeout)?
         .with_ip_family(settings.ip_family)
         .with_transport(settings.transport.clone());
+    if let Some(tp) = traceparent.clone() {
+        grant = grant.with_traceparent(tp)?;
+    }
     let samples = tokio::select! {
         res = grant.run() => res?,
         stop = crate::wait_interrupt() => return Ok(ExitCode::from(stop?)),
     };
+    if let (Some(path), Some(tp)) = (args.trace_file.as_deref(), traceparent.as_deref()) {
+        trace_file::write_trace_file(path, tp, "routes --probe", None)?;
+    }
     let fastest = samples
         .iter()
         .find(|s| s.ok && s.median_ms.is_some())

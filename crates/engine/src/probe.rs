@@ -265,7 +265,7 @@ pub struct ProbeTarget {
     pub model_specs: Vec<ModelSpec>,
 }
 
-fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let filtered: String = raw
         .chars()
         .filter(|c| {
@@ -391,6 +391,11 @@ impl ProbeTarget {
             models: Vec::new(),
             model_specs: Vec::new(),
         })
+    }
+
+    /// Return true when the canonical URL carries only the root `/` path.
+    pub fn is_origin_root(&self) -> bool {
+        reqwest::Url::parse(&self.url).is_ok_and(|u| u.path() == "/")
     }
 
     /// Attach sanitized, credential-free harness metadata (`active` status and
@@ -788,6 +793,8 @@ pub struct ProbeReport {
     pub finished_at_utc: String,
     pub proxied: bool,
     pub proxy_env_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     pub results: Vec<ProbeOutcome>,
 }
 
@@ -887,7 +894,15 @@ fn classify_probe_reqwest_error(
     probe_error_from_engine(&engine_err)
 }
 
-async fn resolve_pinned(
+pub(crate) async fn resolve_pinned_target(
+    target: &ProbeTarget,
+    ip_family: IpFamily,
+    policy: ProbePolicy,
+) -> Result<(SocketAddr, Option<f64>), (Option<f64>, ProbeErrorClass, String)> {
+    resolve_pinned(target, ip_family, policy).await
+}
+
+pub(crate) async fn resolve_pinned(
     target: &ProbeTarget,
     ip_family: IpFamily,
     policy: ProbePolicy,
@@ -1161,8 +1176,9 @@ async fn dial_direct_http1(
 async fn send_head_once(
     sender: &mut http1::SendRequest<Empty<&'static [u8]>>,
     target: &ProbeTarget,
+    traceparent: Option<&str>,
 ) -> Result<(u16, &'static str, f64), (ProbeErrorClass, &'static str)> {
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(Method::HEAD)
         .uri(request_path(target))
         .header(header::HOST, host_header_value(target))
@@ -1171,7 +1187,11 @@ async fn send_head_once(
             concat!("wirepulse/", env!("CARGO_PKG_VERSION")),
         )
         .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(tp) = traceparent {
+        builder = builder.header("traceparent", tp);
+    }
+    let req = builder
         .body(Empty::new())
         .map_err(|_| (ProbeErrorClass::Transport, "Failed to build HEAD request"))?;
 
@@ -1194,6 +1214,7 @@ async fn probe_direct(
     ip_family: IpFamily,
     policy: ProbePolicy,
     tls_config: Option<Arc<rustls::ClientConfig>>,
+    traceparent: Option<&str>,
     events: &EventEmitter,
 ) -> ProbeOutcome {
     let (pinned, dns_ms) = match resolve_pinned(target, ip_family, policy).await {
@@ -1241,7 +1262,7 @@ async fn probe_direct(
     let tls_ms = active.tls_ms_raw.map(round1);
 
     let (first_status, first_version, header_ms_raw) =
-        match send_head_once(&mut active.conn.sender, target).await {
+        match send_head_once(&mut active.conn.sender, target, traceparent).await {
             Ok(triple) => triple,
             Err((class, msg)) => {
                 events.emit(StepRecord {
@@ -1292,14 +1313,21 @@ async fn probe_direct(
             .is_ok_and(|res| res.is_ok());
         let step_result = if !ready {
             // Peer closed keep-alive socket; reconnect cleanly to the pinned IP.
-            redial_and_send(target, pinned, tls_config.clone(), &mut conn, events)
-                .await
-                .inspect(|_| {
-                    reconnects = reconnects.saturating_add(1);
-                })
+            redial_and_send(
+                target,
+                pinned,
+                tls_config.clone(),
+                traceparent,
+                &mut conn,
+                events,
+            )
+            .await
+            .inspect(|_| {
+                reconnects = reconnects.saturating_add(1);
+            })
         } else {
             let warm_start = Instant::now();
-            match send_head_once(&mut conn.sender, target).await {
+            match send_head_once(&mut conn.sender, target, traceparent).await {
                 Ok((status, version, warm_ms)) => {
                     events.emit(StepRecord {
                         phase: "probe",
@@ -1314,11 +1342,18 @@ async fn probe_direct(
                 }
                 Err((ProbeErrorClass::Transport, _)) => {
                     // Handle keep-alive close race after ready() by reconnecting once to pinned IP.
-                    redial_and_send(target, pinned, tls_config.clone(), &mut conn, events)
-                        .await
-                        .inspect(|_| {
-                            reconnects = reconnects.saturating_add(1);
-                        })
+                    redial_and_send(
+                        target,
+                        pinned,
+                        tls_config.clone(),
+                        traceparent,
+                        &mut conn,
+                        events,
+                    )
+                    .await
+                    .inspect(|_| {
+                        reconnects = reconnects.saturating_add(1);
+                    })
                 }
                 Err((class, _)) => {
                     events.emit(StepRecord {
@@ -1423,6 +1458,7 @@ async fn redial_and_send(
     target: &ProbeTarget,
     pinned: SocketAddr,
     tls_config: Option<Arc<rustls::ClientConfig>>,
+    traceparent: Option<&str>,
     conn: &mut DirectConn,
     events: &EventEmitter,
 ) -> Result<(u16, &'static str, f64), ()> {
@@ -1430,7 +1466,7 @@ async fn redial_and_send(
     match dial_direct_http1(target, pinned, tls_config).await {
         Ok(dialed) => {
             *conn = dialed.conn;
-            match send_head_once(&mut conn.sender, target).await {
+            match send_head_once(&mut conn.sender, target, traceparent).await {
                 Ok((status, version, hdr_ms)) => {
                     let sample_ms = dialed.tcp_ms_raw + dialed.tls_ms_raw.unwrap_or(0.0) + hdr_ms;
                     events.emit(StepRecord {
@@ -1479,6 +1515,7 @@ async fn probe_proxied(
     ip_family: IpFamily,
     transport: &ValidatedTransport,
     proxy_url: &str,
+    traceparent: Option<&str>,
     events: &EventEmitter,
 ) -> ProbeOutcome {
     let client =
@@ -1519,12 +1556,11 @@ async fn probe_proxied(
     for _ in 0..samples {
         attempted = attempted.saturating_add(1);
         let start = Instant::now();
-        match client
-            .head(&target.url)
-            .timeout(SAMPLE_TIMEOUT)
-            .send()
-            .await
-        {
+        let mut req = client.head(&target.url).timeout(SAMPLE_TIMEOUT);
+        if let Some(tp) = traceparent {
+            req = req.header(reqwest::header::HeaderName::from_static("traceparent"), tp);
+        }
+        match req.send().await {
             Ok(resp) => {
                 let elapsed = start.elapsed();
                 let status = resp.status().as_u16();
@@ -1656,6 +1692,7 @@ pub struct ProbeOptions {
     pub transport: TransportConfig,
     pub events: Option<EventSink>,
     pub run_id: Option<String>,
+    pub traceparent: Option<String>,
     pub privacy: bool,
     pub with_hops: bool,
 }
@@ -1702,11 +1739,47 @@ pub(crate) async fn run_probes_with_options_and_env(
         transport,
         events,
         run_id,
+        traceparent,
         privacy,
         with_hops,
     } = options;
     let clamped_samples = samples.clamp(1, MAX_PROBE_SAMPLES);
     let started_at_utc = now_utc_rfc3339_ms();
+    let (traceparent, trace_id) = match traceparent.as_deref() {
+        Some(raw) => match crate::trace::W3cTraceparent::parse(raw) {
+            Ok(tp) => (Some(tp.as_str().to_owned()), Some(tp.trace_id().to_owned())),
+            Err(err) => {
+                let results = targets
+                    .iter()
+                    .take(MAX_PROBE_TARGETS)
+                    .map(|t| {
+                        ProbeOutcome::failed(
+                            t,
+                            None,
+                            None,
+                            None,
+                            None,
+                            ProbeErrorClass::Transport,
+                            err.to_string(),
+                        )
+                    })
+                    .collect();
+                return ProbeReport {
+                    scope: "edge_transport_only".into(),
+                    measures_inference: false,
+                    ip_family,
+                    samples_per_target: clamped_samples,
+                    started_at_utc,
+                    finished_at_utc: now_utc_rfc3339_ms(),
+                    proxied: false,
+                    proxy_env_present: crate::env_diag::proxy_env_present_in(env_vars),
+                    trace_id: None,
+                    results,
+                };
+            }
+        },
+        None => (None, None),
+    };
     let ambient_proxy = crate::env_diag::proxy_env_present_in(env_vars);
     let fallback_proxied = match &transport.proxy {
         ProxyMode::None => false,
@@ -1732,6 +1805,7 @@ pub(crate) async fn run_probes_with_options_and_env(
                 finished_at_utc: now_utc_rfc3339_ms(),
                 proxied: fallback_proxied,
                 proxy_env_present: ambient_proxy,
+                trace_id,
                 results,
             };
         }
@@ -1739,8 +1813,10 @@ pub(crate) async fn run_probes_with_options_and_env(
 
     let shared_run_id = run_id.unwrap_or_else(crate::events::new_run_id);
     let direct_emitter =
-        EventEmitter::new(events.clone(), Some(shared_run_id.clone()), privacy, false);
-    let proxied_emitter = EventEmitter::new(events, Some(shared_run_id), privacy, true);
+        EventEmitter::new(events.clone(), Some(shared_run_id.clone()), privacy, false)
+            .with_trace_id(trace_id.clone());
+    let proxied_emitter = EventEmitter::new(events, Some(shared_run_id), privacy, true)
+        .with_trace_id(trace_id.clone());
 
     let mut tls_cfg: Option<Arc<rustls::ClientConfig>> = None;
     let mut any_proxied = false;
@@ -1772,6 +1848,7 @@ pub(crate) async fn run_probes_with_options_and_env(
                 ip_family,
                 &validated,
                 &proxy_url,
+                traceparent.as_deref(),
                 &proxied_emitter,
             )
             .await
@@ -1799,6 +1876,7 @@ pub(crate) async fn run_probes_with_options_and_env(
                 ip_family,
                 policy,
                 tls_cfg.clone(),
+                traceparent.as_deref(),
                 &direct_emitter,
             )
             .await;
@@ -1828,6 +1906,7 @@ pub(crate) async fn run_probes_with_options_and_env(
         finished_at_utc: now_utc_rfc3339_ms(),
         proxied: any_proxied,
         proxy_env_present: ambient_proxy,
+        trace_id,
         results,
     }
 }
@@ -2337,6 +2416,7 @@ mod tests {
                 },
                 events: Some(ev_tx),
                 run_id: Some("1122334455667788".into()),
+                traceparent: None,
                 privacy: false,
                 with_hops: false,
             },
@@ -2441,6 +2521,7 @@ mod tests {
                 },
                 events: Some(ev_tx),
                 run_id: Some("deadbeef00112233".into()),
+                traceparent: None,
                 privacy: true,
                 with_hops: false,
             },
@@ -2482,6 +2563,7 @@ mod tests {
                 },
                 events: None,
                 run_id: None,
+                traceparent: None,
                 privacy: false,
                 with_hops: false,
             },
@@ -2522,6 +2604,7 @@ mod tests {
                 },
                 events: None,
                 run_id: None,
+                traceparent: None,
                 privacy: false,
                 with_hops: false,
             },

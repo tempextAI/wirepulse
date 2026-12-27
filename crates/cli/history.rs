@@ -3,7 +3,9 @@ use jiff::Zoned;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::ValueRef};
 use serde::Serialize;
 use std::{fs, path::Path};
-use wirepulse_core::{Diagnostics, MAX_LOADED_PROBES_PER_DIRECTION, Measurement, Profile, Route};
+use wirepulse_core::{
+    Diagnostics, MAX_LOADED_PROBES_PER_DIRECTION, MAX_STREAMS, Measurement, Profile, Route,
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Run {
@@ -260,11 +262,13 @@ fn valid_upload_only_prior(d: &Diagnostics, up_mb: f64) -> bool {
     }
     if up_mb == 10.0 {
         d.prior_upload_bytes <= 10 * MB
-            && (d.prior_upload_bytes == 10 * MB
+            && (d.streams.is_some()
+                || d.prior_upload_bytes == 10 * MB
                 || d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
     } else if up_mb == 15.0 {
         d.prior_upload_bytes <= 25 * MB
-            && (d.prior_upload_bytes == 20 * MB
+            && (d.streams.is_some()
+                || d.prior_upload_bytes == 20 * MB
                 || d.prior_upload_bytes == 25 * MB
                 || d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
     } else {
@@ -304,7 +308,8 @@ fn valid_prior_bytes(d: &Diagnostics, down_mb: f64, up_mb: f64) -> bool {
     // Only a complete primary download can precede an upload refusal.
     (d.prior_download_bytes == 0 || d.prior_download_bytes == primary_down_bytes)
         && d.prior_upload_bytes <= primary_up_bytes
-        && (d.prior_upload_bytes == primary_up_bytes
+        && (d.streams.is_some()
+            || d.prior_upload_bytes == primary_up_bytes
             || d.prior_upload_bytes.is_multiple_of(UPLOAD_BLOCK_BYTES))
         && (d.prior_upload_bytes == 0 || d.prior_download_bytes > 0)
 }
@@ -339,10 +344,55 @@ fn read_diagnostics(
             .unwrap_or_default(),
         None => "",
     };
-    let valid_route = Route::ALL
-        .into_iter()
-        .any(|route| route_accepts_diagnostics(route, host, down_mb, up_mb, &d));
-    (valid_route && valid_timings(&d, down_mb, up_mb) && valid_utc_fields(&d)).then_some(d)
+    let valid_route = peer_accepts_diagnostics(host, down_mb, up_mb, &d)
+        || Route::ALL
+            .into_iter()
+            .any(|route| route_accepts_diagnostics(route, host, down_mb, up_mb, &d));
+    (valid_route
+        && valid_timings(&d, down_mb, up_mb)
+        && valid_utc_fields(&d)
+        && valid_stream_and_trace_fields(&d))
+    .then_some(d)
+}
+
+fn valid_trace_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && s.bytes().any(|b| b != b'0')
+}
+
+fn valid_stream_and_trace_fields(d: &Diagnostics) -> bool {
+    d.streams.is_none_or(|s| (2..=MAX_STREAMS).contains(&s))
+        && d.trace_id.as_deref().is_none_or(valid_trace_id)
+}
+
+fn peer_accepts_diagnostics(host: &str, down_mb: f64, up_mb: f64, d: &Diagnostics) -> bool {
+    if host != "peer" || d.retry {
+        return false;
+    }
+    let matching_up = [25_u32, 50, 100].into_iter().find_map(|s| {
+        let (d_mb, u_mb) = wirepulse_core::payload(s).ok()?;
+        if (f64::from(d_mb) == down_mb && f64::from(u_mb) == up_mb)
+            || (down_mb == 0.0 && f64::from(u_mb) == up_mb)
+        {
+            Some(u64::from(u_mb))
+        } else if f64::from(d_mb) == down_mb && up_mb == 0.0 {
+            Some(0)
+        } else {
+            None
+        }
+    });
+    let Some(up) = matching_up else {
+        return false;
+    };
+    let stream_count = u64::from(d.streams.unwrap_or(1));
+    let reply_budget = if up == 0 {
+        0
+    } else {
+        BASE_REPLY_BYTES.saturating_mul(stream_count)
+    };
+    d.echo_bytes <= reply_budget
 }
 
 fn valid_utc_timestamp(s: &str) -> bool {
@@ -413,10 +463,11 @@ fn route_accepts_diagnostics(
     let Some(up) = matching_up else {
         return false;
     };
+    let stream_count = u64::from(d.streams.unwrap_or(1));
     let reply_budget = if up == 0 {
         0
     } else {
-        BASE_REPLY_BYTES + if legacy_echo { 2 * up * MB } else { 0 }
+        BASE_REPLY_BYTES.saturating_mul(stream_count) + if legacy_echo { 2 * up * MB } else { 0 }
     };
     d.echo_bytes <= reply_budget
         && (!d.retry || route == Route::Nuremberg)
@@ -554,71 +605,84 @@ pub fn validate_timestamp(input: &str, end_of_day: bool) -> Result<String> {
     }
 }
 
-fn route_servers(route: Route) -> Vec<String> {
+fn route_server_pair(route: Route) -> (String, String) {
     if route == Route::Cloudflare {
-        vec![route.download_host().to_owned()]
+        let host = route.download_host().to_owned();
+        (host.clone(), host)
     } else {
-        vec![
+        (
             format!("{} / {}", route.download_host(), route.upload_host()),
             format!("{} / postman-echo.com", route.download_host()),
-        ]
+        )
     }
 }
 
-fn build_where(
-    conn: &Connection,
-    filter: &Filter,
-) -> Result<(String, Vec<rusqlite::types::Value>)> {
-    use rusqlite::types::Value as SqlVal;
-    let mut clauses = Vec::new();
-    let mut args = Vec::new();
-    if let Some(since) = &filter.since {
-        clauses.push("tested_at >= ?".to_owned());
-        args.push(SqlVal::Text(validate_timestamp(since, false)?));
-    }
-    if let Some(until) = &filter.until {
-        clauses.push("tested_at <= ?".to_owned());
-        args.push(SqlVal::Text(validate_timestamp(until, true)?));
-    }
-    if let Some(route) = filter.route {
+struct PreparedFilter {
+    since: Option<String>,
+    until: Option<String>,
+    servers: Option<(String, String)>,
+    empty_match: bool,
+}
+
+fn prepare_filter(conn: &Connection, filter: &Filter) -> Result<PreparedFilter> {
+    let since = match &filter.since {
+        Some(ts) => Some(validate_timestamp(ts, false)?),
+        None => None,
+    };
+    let until = match &filter.until {
+        Some(ts) => Some(validate_timestamp(ts, true)?),
+        None => None,
+    };
+    let (servers, empty_match) = if let Some(route) = filter.route {
         let has_server = columns(conn)?
             .iter()
             .any(|name| name.eq_ignore_ascii_case("server"));
-        if !has_server {
-            clauses.push("1 = 0".to_owned());
+        if has_server {
+            (Some(route_server_pair(route)), false)
         } else {
-            let hosts = route_servers(route);
-            let placeholders = vec!["?"; hosts.len()].join(", ");
-            clauses.push(format!("server IN ({placeholders})"));
-            for host in hosts {
-                args.push(SqlVal::Text(host));
-            }
+            (None, true)
         }
-    }
-    let where_sql = if clauses.is_empty() {
-        String::new()
     } else {
-        format!(" WHERE {}", clauses.join(" AND "))
+        (None, false)
     };
-    Ok((where_sql, args))
+    Ok(PreparedFilter {
+        since,
+        until,
+        servers,
+        empty_match,
+    })
 }
 
 fn query(conn: &Connection, limit: i64, private: bool) -> Result<Vec<Run>> {
-    query_with_where(conn, "", &[], limit, 0, private)
+    let empty = PreparedFilter {
+        since: None,
+        until: None,
+        servers: None,
+        empty_match: false,
+    };
+    query_filtered(conn, &empty, limit, 0, private)
 }
 
-fn query_with_where(
+fn query_filtered(
     conn: &Connection,
-    where_sql: &str,
-    where_args: &[rusqlite::types::Value],
+    filter: &PreparedFilter,
     limit: i64,
     offset: i64,
     private: bool,
 ) -> Result<Vec<Run>> {
+    if filter.empty_match {
+        return Ok(Vec::new());
+    }
     // Older databases can omit optional columns. Resolve names once, using
     // SQLite's case-insensitive matching, without migrating read-only files.
-    let sql = format!("SELECT * FROM results{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?");
-    let mut stmt = conn.prepare(&sql)?;
+    const SQL_NO_ROUTE: &str = "SELECT * FROM results WHERE (?1 IS NULL OR tested_at >= ?1) AND (?2 IS NULL OR tested_at <= ?2) ORDER BY id DESC LIMIT ?3 OFFSET ?4";
+    const SQL_WITH_ROUTE: &str = "SELECT * FROM results WHERE (?1 IS NULL OR tested_at >= ?1) AND (?2 IS NULL OR tested_at <= ?2) AND server IN (?3, ?4) ORDER BY id DESC LIMIT ?5 OFFSET ?6";
+    let sql = if filter.servers.is_some() {
+        SQL_WITH_ROUTE
+    } else {
+        SQL_NO_ROUTE
+    };
+    let mut stmt = conn.prepare(sql)?;
     let id = stmt.column_index("id")?;
     let tested_at = stmt.column_index("tested_at")?;
     let ping = stmt.column_index("ping_ms")?;
@@ -638,9 +702,20 @@ fn query_with_where(
     let server = optional("server");
     let protocol = optional("protocol");
     let lan_ip = optional("lan_ip");
-    let mut all_args = where_args.to_vec();
-    all_args.push(rusqlite::types::Value::Integer(limit));
-    all_args.push(rusqlite::types::Value::Integer(offset));
+    use rusqlite::types::Value as SqlVal;
+    let opt_text = |s: &Option<String>| match s {
+        Some(v) => SqlVal::Text(v.clone()),
+        None => SqlVal::Null,
+    };
+    let mut all_args = Vec::with_capacity(6);
+    all_args.push(opt_text(&filter.since));
+    all_args.push(opt_text(&filter.until));
+    if let Some((h1, h2)) = &filter.servers {
+        all_args.push(SqlVal::Text(h1.clone()));
+        all_args.push(SqlVal::Text(h2.clone()));
+    }
+    all_args.push(SqlVal::Integer(limit));
+    all_args.push(SqlVal::Integer(offset));
     let rows = stmt.query_map(rusqlite::params_from_iter(all_args.iter()), |r| {
         let number = |index: Option<usize>| match index {
             Some(i) => r.get::<_, Option<f64>>(i),
@@ -681,7 +756,11 @@ fn query_with_where(
             },
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut out = Vec::with_capacity(usize::try_from(limit).unwrap_or(32).min(256));
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
 }
 
 pub fn read(path: &Path, limit: usize, private: bool) -> Result<(usize, Vec<Run>)> {
@@ -714,16 +793,27 @@ pub fn read_filtered(
         return Ok((0, 0, Vec::new()));
     }
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM results", [], |r| r.get(0))?;
-    let (where_sql, where_args) = build_where(&conn, filter)?;
-    let count_sql = format!("SELECT COUNT(*) FROM results{where_sql}");
-    let matched: i64 = conn.query_row(
-        &count_sql,
-        rusqlite::params_from_iter(where_args.iter()),
-        |r| r.get(0),
-    )?;
+    let prepared = prepare_filter(&conn, filter)?;
+    let matched: i64 = if prepared.empty_match {
+        0
+    } else if prepared.since.is_none() && prepared.until.is_none() && prepared.servers.is_none() {
+        total
+    } else if let Some((h1, h2)) = &prepared.servers {
+        conn.query_row(
+            "SELECT COUNT(*) FROM results WHERE (?1 IS NULL OR tested_at >= ?1) AND (?2 IS NULL OR tested_at <= ?2) AND server IN (?3, ?4)",
+            params![prepared.since.as_deref(), prepared.until.as_deref(), h1, h2],
+            |r| r.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*) FROM results WHERE (?1 IS NULL OR tested_at >= ?1) AND (?2 IS NULL OR tested_at <= ?2)",
+            params![prepared.since.as_deref(), prepared.until.as_deref()],
+            |r| r.get(0),
+        )?
+    };
     let lim: i64 = if limit == 0 { -1 } else { limit.try_into()? };
     let off: i64 = filter.offset.try_into()?;
-    let rows = query_with_where(&conn, &where_sql, &where_args, lim, off, private)?;
+    let rows = query_filtered(&conn, &prepared, lim, off, private)?;
     Ok((total.try_into()?, matched.try_into()?, rows))
 }
 
@@ -778,6 +868,7 @@ pub fn prior_matching(path: &Path, target: &Run, limit: usize) -> Result<Vec<Run
     let m = &target.data;
     if m.diagnostics.as_ref().is_some_and(|d| d.proxied)
         || m.profile.server.is_empty()
+        || m.profile.server == "peer"
         || !m.down_mb.is_finite()
         || !m.up_mb.is_finite()
         || m.down_mb <= 0.0

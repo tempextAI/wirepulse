@@ -1516,7 +1516,12 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wirepulse");
     assert_eq!(
         lines[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(8)
+        Some(9)
+    );
+    assert!(
+        lines[2]["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["name"] == "sse_probe"))
     );
     assert_eq!(lines[3]["result"]["isError"], false);
     assert_eq!(
@@ -1862,5 +1867,497 @@ fn directional_watch_routes_probe_and_history_stats_contracts() -> Result<(), Bo
     let csv_text = String::from_utf8(csv_stats.stdout)?;
     assert!(csv_text.starts_with("metric,count,min,p50,p95,max,mean,stddev\n"));
     assert!(csv_text.contains("download_mbps,3,"));
+    Ok(())
+}
+
+#[test]
+fn multi_stream_trace_prometheus_sse_and_peer_cli_guardrails() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let trace_out = home.path().join("trace.json");
+
+    // 1. --streams dry-run preserves total payload budget and validates 1..=8.
+    let streams_dry = run(
+        home.path(),
+        &[
+            "run",
+            "--streams",
+            "4",
+            "--traceparent",
+            tp,
+            "--dry-run",
+            "--offline",
+            "--json",
+        ],
+    )?;
+    assert!(streams_dry.status.success());
+    let streams_json: Value = serde_json::from_slice(&streams_dry.stdout)?;
+    assert_eq!(streams_json["streams"], 4);
+    assert_eq!(streams_json["down_mb"], 25);
+    assert_eq!(streams_json["up_mb"], 10);
+    assert_eq!(streams_json["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+
+    assert_eq!(
+        run(home.path(), &["run", "--streams", "9", "--offline"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(home.path(), &["run", "--streams", "0", "--offline"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &["run", "--traceparent", "bad-header", "--offline"]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // 2. --peer conflicts with --route and --fallback, rejects subpath, and enforces SSRF/HTTP gates.
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "run",
+                "--peer",
+                "http://127.0.0.1:9000",
+                "--route",
+                "hil",
+                "--allow-local",
+                "--allow-insecure-http",
+                "--dry-run",
+                "--offline"
+            ]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "run",
+                "--peer",
+                "http://127.0.0.1:9000",
+                "--fallback",
+                "--allow-local",
+                "--allow-insecure-http",
+                "--dry-run",
+                "--offline"
+            ]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "run",
+                "--peer",
+                "http://127.0.0.1:9000/extra",
+                "--allow-local",
+                "--allow-insecure-http",
+                "--dry-run",
+                "--offline"
+            ]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "run",
+                "--peer",
+                "http://127.0.0.1:9000",
+                "--dry-run",
+                "--offline"
+            ]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    let peer_dry = run(
+        home.path(),
+        &[
+            "run",
+            "--peer",
+            "http://127.0.0.1:9000",
+            "--allow-local",
+            "--allow-insecure-http",
+            "--streams",
+            "2",
+            "--dry-run",
+            "--offline",
+            "--json",
+        ],
+    )?;
+    assert!(peer_dry.status.success());
+    let peer_dry_json: Value = serde_json::from_slice(&peer_dry.stdout)?;
+    assert_eq!(peer_dry_json["route"], "peer");
+    assert_eq!(peer_dry_json["streams"], 2);
+    assert_eq!(peer_dry_json["peer"], "http://127.0.0.1:9000/");
+
+    // 3. --no-save refuses --trace-file (exit 3) without running network I/O.
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "run",
+                "--no-save",
+                "--trace-file",
+                &trace_out.display().to_string(),
+                "--peer",
+                "http://127.0.0.1:9",
+                "--allow-local",
+                "--allow-insecure-http"
+            ]
+        )?
+        .status
+        .code(),
+        Some(3)
+    );
+    assert!(!trace_out.exists());
+
+    // 4. peer serve dry-run, LAN guard, and offline exit 3.
+    assert_eq!(
+        run(
+            home.path(),
+            &["peer", "serve", "--bind", "0.0.0.0:0", "--dry-run"]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    let peer_srv_dry = run(
+        home.path(),
+        &[
+            "peer",
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--ttl-secs",
+            "60",
+            "--max-requests",
+            "20",
+            "--dry-run",
+            "--offline",
+            "--json",
+        ],
+    )?;
+    assert!(peer_srv_dry.status.success());
+    let peer_srv_json: Value = serde_json::from_slice(&peer_srv_dry.stdout)?;
+    assert_eq!(peer_srv_json["ttl_secs"], 60);
+    assert_eq!(peer_srv_json["max_requests"], 20);
+    assert_eq!(
+        run(home.path(), &["peer", "serve", "--offline", "--json"])?
+            .status
+            .code(),
+        Some(3)
+    );
+
+    // 5. sse dry-run and offline exit 3.
+    let sse_dry = run(
+        home.path(),
+        &[
+            "sse",
+            "http://127.0.0.1:9000/__sse",
+            "--allow-local",
+            "--allow-insecure-http",
+            "--max-events",
+            "5",
+            "--traceparent",
+            tp,
+            "--dry-run",
+            "--offline",
+            "--json",
+        ],
+    )?;
+    assert!(sse_dry.status.success());
+    let sse_dry_json: Value = serde_json::from_slice(&sse_dry.stdout)?;
+    assert_eq!(sse_dry_json["scope"], "sse_transport_cadence_only");
+    assert_eq!(sse_dry_json["measures_inference"], false);
+    assert_eq!(sse_dry_json["max_events"], 5);
+    assert_eq!(sse_dry_json["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "sse",
+                "http://127.0.0.1:9000/__sse",
+                "--allow-local",
+                "--allow-insecure-http",
+                "--offline",
+                "--json"
+            ]
+        )?
+        .status
+        .code(),
+        Some(3)
+    );
+
+    // 6. --prometheus works offline on history stats (with privacy redaction) and fails on incompatible commands.
+    assert!(run(home.path(), &["init", "--offline"])?.status.success());
+    let db = home.path().join(".wirepulse/history.db");
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server) VALUES
+         ('2026-12-26 12:00', 14.0, 1.1, 240.0, 65.0, 25, 10, 'speed.cloudflare.com')",
+        [],
+    )?;
+    drop(conn);
+
+    let prom_stats = run(
+        home.path(),
+        &["--offline", "history", "stats", "--prometheus"],
+    )?;
+    assert!(prom_stats.status.success());
+    let prom_text = String::from_utf8(prom_stats.stdout)?;
+    assert!(prom_text.contains("# HELP wirepulse_history_runs_analyzed"));
+    assert!(prom_text.contains("wirepulse_history_runs_analyzed 1"));
+    assert!(prom_text.contains("route=\"cloudflare\""));
+
+    let prom_priv = run(
+        home.path(),
+        &["--offline", "--privacy", "history", "stats", "--prometheus"],
+    )?;
+    assert!(prom_priv.status.success());
+    let prom_priv_text = String::from_utf8(prom_priv.stdout)?;
+    assert!(!prom_priv_text.contains("cloudflare"));
+
+    assert_eq!(
+        run(home.path(), &["--man", "--prometheus"])?.status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(
+            home.path(),
+            &[
+                "run",
+                "--watch",
+                "30",
+                "--prometheus",
+                "--dry-run",
+                "--offline"
+            ]
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn loopback_peer_serve_multi_stream_trace_prometheus_and_sse_end_to_end()
+-> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let home = tempfile::tempdir()?;
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let trace_path = home.path().join("trace-trace.json");
+
+    // 7 (run 1) + 7 (run 2) + 1 (sse json) + 1 (sse prom) = 16 requests.
+    let mut server_guard = ChildGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "peer",
+                "serve",
+                "--bind",
+                "127.0.0.1:0",
+                "--ttl-secs",
+                "30",
+                "--max-requests",
+                "16",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    ));
+    let stdout = server_guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or("missing peer stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line)?;
+    let ready: Value = serde_json::from_str(&ready_line)?;
+    assert_eq!(ready["ok"], true);
+    assert_eq!(ready["event"], "listening");
+    let peer_url = ready["url"].as_str().ok_or("missing peer url")?.to_owned();
+
+    // 1. Multi-stream download-only peer run with --traceparent, --trace-file, --save, and --json.
+    let run1 = run(
+        home.path(),
+        &[
+            "run",
+            "--peer",
+            &peer_url,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--streams",
+            "2",
+            "--download-only",
+            "--traceparent",
+            tp,
+            "--trace-file",
+            &trace_path.display().to_string(),
+            "--save",
+            "--json",
+        ],
+    )?;
+    assert!(
+        run1.status.success(),
+        "peer run1 stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let run1_json: Value = serde_json::from_slice(&run1.stdout)?;
+    assert_eq!(run1_json["ok"], true);
+    assert_eq!(run1_json["down_mb"], 25.0);
+    assert_eq!(run1_json["up_mb"], 0.0);
+    assert_eq!(run1_json["profile"]["server"], "peer");
+    assert_eq!(run1_json["diagnostics"]["streams"], 2);
+    assert_eq!(
+        run1_json["diagnostics"]["trace_id"],
+        "4bf92f3577b34da6a3ce929d0e0e4736"
+    );
+    assert_eq!(run1_json["saved"], true);
+
+    // Verify 0600 trace-file contents and saved history read-back.
+    let tf_json: Value = serde_json::from_str(&std::fs::read_to_string(&trace_path)?)?;
+    assert_eq!(tf_json["traceparent"], tp);
+    assert_eq!(tf_json["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(tf_json["command"], "run");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&trace_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let hist = run(home.path(), &["--offline", "history", "--json"])?;
+    assert!(hist.status.success());
+    let hist_json: Value = serde_json::from_slice(&hist.stdout)?;
+    assert_eq!(hist_json["runs"][0]["profile"]["server"], "peer");
+    assert_eq!(hist_json["runs"][0]["diagnostics"]["streams"], 2);
+    assert_eq!(
+        hist_json["runs"][0]["diagnostics"]["trace_id"],
+        "4bf92f3577b34da6a3ce929d0e0e4736"
+    );
+
+    // 2. Peer run with --prometheus output.
+    let run2 = run(
+        home.path(),
+        &[
+            "run",
+            "--peer",
+            &peer_url,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--streams",
+            "2",
+            "--download-only",
+            "--prometheus",
+        ],
+    )?;
+    assert!(
+        run2.status.success(),
+        "peer run2 stderr: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let prom_run = String::from_utf8(run2.stdout)?;
+    assert!(prom_run.contains("wirepulse_ping_ms{route=\"peer\"}"));
+    assert!(prom_run.contains("wirepulse_download_mbps{route=\"peer\"}"));
+    assert!(prom_run.contains("wirepulse_streams{route=\"peer\"} 2"));
+    assert!(!prom_run.contains("_upload_mbps{"));
+
+    // 3. SSE cadence probe against peer /__sse in JSON and Prometheus modes.
+    let sse_url = format!("{peer_url}/__sse");
+    let sse1 = run(
+        home.path(),
+        &[
+            "sse",
+            &sse_url,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--max-events",
+            "4",
+            "--traceparent",
+            tp,
+            "--json",
+        ],
+    )?;
+    assert!(
+        sse1.status.success(),
+        "sse json stderr: {}",
+        String::from_utf8_lossy(&sse1.stderr)
+    );
+    let sse1_json: Value = serde_json::from_slice(&sse1.stdout)?;
+    assert_eq!(sse1_json["ok"], true);
+    assert_eq!(sse1_json["events_received"], 4);
+    assert_eq!(sse1_json["is_event_stream"], true);
+    assert_eq!(sse1_json["unexpected_compression"], false);
+    assert_eq!(sse1_json["buffering_suspected"], false);
+    assert_eq!(sse1_json["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+
+    let sse2 = run(
+        home.path(),
+        &[
+            "sse",
+            &sse_url,
+            "--allow-local",
+            "--allow-insecure-http",
+            "--max-events",
+            "4",
+            "--prometheus",
+        ],
+    )?;
+    assert!(sse2.status.success());
+    let sse2_prom = String::from_utf8(sse2.stdout)?;
+    assert!(sse2_prom.contains("wirepulse_sse_up{host=\"127.0.0.1\"} 1"));
+    assert!(sse2_prom.contains("wirepulse_sse_events_received{host=\"127.0.0.1\"} 4"));
+    assert!(sse2_prom.contains("wirepulse_sse_buffering_suspected{host=\"127.0.0.1\"} 0"));
+
+    // 4. Peer server exits cleanly on max_requests == 16 with summary JSON line.
+    let mut stop_line = String::new();
+    reader.read_line(&mut stop_line)?;
+    let stopped: Value = serde_json::from_str(&stop_line)?;
+    assert_eq!(stopped["ok"], true);
+    assert_eq!(stopped["event"], "stopped");
+    assert_eq!(stopped["summary"]["requests_handled"], 16);
+    assert_eq!(stopped["summary"]["stop_reason"], "max_requests");
+    assert!(stopped["summary"]["bytes_sent"].as_u64().unwrap_or(0) >= 50_000_000);
+
+    if let Some(mut child) = server_guard.0.take() {
+        let status = child.wait()?;
+        assert!(status.success());
+    }
     Ok(())
 }

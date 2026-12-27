@@ -6,19 +6,22 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub use wirepulse_engine::{
-    AgentEnvReport, CaBundleCheck, CaBundleStatus, DEFAULT_PROBE_SAMPLES, Diagnostics,
-    DualStackReport, EnvIssue, ErrorClass, EventSink, HOP_TRACE_TIMEOUT, HopEntry, HopTrace,
-    HttpStepEvent, IpFamily, IssueSeverity, LoadedLatency, LoopbackPortCheck, MAX_CA_CERT_BYTES,
-    MAX_CA_CERT_FILES, MAX_HOPS, MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOOPBACK_PORTS,
-    MAX_MODEL_CATALOG_BYTES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS,
-    MODEL_CATALOG_URL, Measurement, ModelCost, ModelSpec, ProbeErrorClass, ProbeOptions,
-    ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, Profile, Progress,
-    ProxyCaseConflict, ProxyMode, QosBand, QosInput, Route, RunOptions, StatusClass,
-    TransferDirection, TransportConfig, TransportQos, TransportQosFactors, compute_transport_qos,
-    fetch_model_catalog, inspect_agent_env, inspect_dual_stack, new_run_id, now_utc_rfc3339_ms,
-    parse_traceroute_output, payload, probe, probe_with_transport, proxy_env_present,
-    redact_hop_trace, redacted_proxy_url, trace_hops, trim_idle_caches, validate_ip,
-    validate_proxy_url,
+    AgentEnvReport, CaBundleCheck, CaBundleStatus, DEFAULT_PEER_REQUESTS, DEFAULT_PEER_TTL_SECS,
+    DEFAULT_PROBE_SAMPLES, DEFAULT_SSE_EVENTS, Diagnostics, DualStackReport, EnvIssue, ErrorClass,
+    EventSink, HOP_TRACE_TIMEOUT, HopEntry, HopTrace, HttpStepEvent, IpFamily, IssueSeverity,
+    LoadedLatency, LoopbackPortCheck, MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, MAX_HOPS,
+    MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOOPBACK_PORTS, MAX_MODEL_CATALOG_BYTES,
+    MAX_PEER_BODY_BYTES, MAX_PEER_REQUESTS, MAX_PEER_TTL_SECS, MAX_PROBE_SAMPLES,
+    MAX_PROBE_TARGETS, MAX_SSE_BYTES, MAX_SSE_DURATION, MAX_SSE_EVENTS, MAX_STREAMS,
+    MAX_TARGET_MODELS, MIN_PEER_TTL_SECS, MODEL_CATALOG_URL, Measurement, ModelCost, ModelSpec,
+    PeerListener, PeerServerConfig, PeerServerSummary, ProbeErrorClass, ProbeOptions, ProbeOutcome,
+    ProbePolicy, ProbePreset, ProbeReport, ProbeTarget, Profile, Progress, ProxyCaseConflict,
+    ProxyMode, QosBand, QosInput, Route, RunOptions, SseOptions, SseReport, StatusClass,
+    TransferDirection, TransportConfig, TransportQos, TransportQosFactors, W3cTraceparent,
+    compute_transport_qos, fetch_model_catalog, inspect_agent_env, inspect_dual_stack,
+    measure_peer, new_run_id, now_utc_rfc3339_ms, parse_traceroute_output, payload, probe,
+    probe_sse, probe_with_transport, proxy_env_present, redact_hop_trace, redacted_proxy_url,
+    trace_hops, trace_id_from_raw, trim_idle_caches, validate_ip, validate_proxy_url,
 };
 
 pub const NAME: &str = "WirePulse";
@@ -50,6 +53,7 @@ pub const THEMES: [&str; 8] = [
 /// fn main() -> Result<(), String> {
 ///     let (down_mb, up_mb) = payload(50).map_err(|err| err.to_string())?;
 ///     assert_eq!((down_mb, up_mb), (50, 20));
+///     assert_eq!(payload(25).ok(), Some((25, 10)));
 ///
 ///     let grant = Grant::for_route(50, true, false, Duration::from_secs(60), Route::Hillsboro)?
 ///         .with_ip_family(IpFamily::V4);
@@ -65,9 +69,11 @@ pub struct Grant {
     route: Route,
     ip_family: IpFamily,
     direction: TransferDirection,
+    streams: u8,
     transport: TransportConfig,
     events: Option<EventSink>,
     run_id: Option<String>,
+    traceparent: Option<String>,
     deadline: Instant,
 }
 
@@ -104,9 +110,11 @@ impl Grant {
             route,
             ip_family: IpFamily::Auto,
             direction: TransferDirection::Both,
+            streams: 1,
             transport: TransportConfig::default(),
             events: None,
             run_id: None,
+            traceparent: None,
             deadline: Instant::now() + duration,
         })
     }
@@ -121,6 +129,22 @@ impl Grant {
     pub fn with_direction(mut self, direction: TransferDirection) -> Self {
         self.direction = direction;
         self
+    }
+
+    /// Split the fixed byte budget across `1..=MAX_STREAMS` concurrent HTTP transfers.
+    pub fn with_streams(mut self, streams: u8) -> Result<Self, String> {
+        if !(1..=MAX_STREAMS).contains(&streams) {
+            return Err(format!("Stream count must be between 1 and {MAX_STREAMS}"));
+        }
+        self.streams = streams;
+        Ok(self)
+    }
+
+    /// Attach an opt-in W3C `traceparent` header for distributed tracing / OpenTelemetry correlation.
+    pub fn with_traceparent(mut self, traceparent: String) -> Result<Self, String> {
+        let parsed = W3cTraceparent::parse(&traceparent)?;
+        self.traceparent = Some(parsed.as_str().to_owned());
+        Ok(self)
     }
 
     /// Configure explicit proxy and/or additive PEM root CA bundles.
@@ -154,9 +178,11 @@ impl Grant {
         let options = RunOptions {
             ip_family: self.ip_family,
             direction: self.direction,
+            streams: self.streams,
             transport: self.transport.clone(),
             events: self.events.clone(),
             run_id: self.run_id.clone(),
+            traceparent: self.traceparent.clone(),
         };
         let measurement = async {
             if self.loaded_latency {
@@ -213,6 +239,7 @@ pub struct ProbeGrant {
     transport: TransportConfig,
     events: Option<EventSink>,
     run_id: Option<String>,
+    traceparent: Option<String>,
     privacy: bool,
     hops: bool,
     deadline: Instant,
@@ -250,6 +277,7 @@ impl ProbeGrant {
             transport: TransportConfig::default(),
             events: None,
             run_id: None,
+            traceparent: None,
             privacy: false,
             hops: false,
             deadline: Instant::now() + duration,
@@ -267,6 +295,13 @@ impl ProbeGrant {
         self.events = Some(events);
         self.run_id = Some(run_id);
         self
+    }
+
+    /// Attach an opt-in W3C `traceparent` header for probe requests.
+    pub fn with_traceparent(mut self, traceparent: String) -> Result<Self, String> {
+        let parsed = W3cTraceparent::parse(&traceparent)?;
+        self.traceparent = Some(parsed.as_str().to_owned());
+        Ok(self)
     }
 
     /// Redact target hostnames in streamed `http_step` telemetry.
@@ -295,6 +330,7 @@ impl ProbeGrant {
             transport: self.transport,
             events: self.events,
             run_id: self.run_id,
+            traceparent: self.traceparent,
             privacy: self.privacy,
             with_hops: self.hops,
         };
@@ -734,6 +770,7 @@ pub struct RouteLatencyGrant {
     routes: Vec<Route>,
     ip_family: IpFamily,
     transport: TransportConfig,
+    traceparent: Option<String>,
     deadline: Instant,
 }
 
@@ -761,6 +798,7 @@ impl RouteLatencyGrant {
             routes,
             ip_family: IpFamily::Auto,
             transport: TransportConfig::default(),
+            traceparent: None,
             deadline: Instant::now() + duration,
         })
     }
@@ -775,6 +813,12 @@ impl RouteLatencyGrant {
         self
     }
 
+    pub fn with_traceparent(mut self, traceparent: String) -> Result<Self, String> {
+        let parsed = W3cTraceparent::parse(&traceparent)?;
+        self.traceparent = Some(parsed.as_str().to_owned());
+        Ok(self)
+    }
+
     pub async fn run(self) -> Result<Vec<RouteLatencySample>, String> {
         if self.deadline <= Instant::now() {
             return Err("Route latency grant expired".into());
@@ -782,9 +826,11 @@ impl RouteLatencyGrant {
         let options = RunOptions {
             ip_family: self.ip_family,
             direction: TransferDirection::Both,
+            streams: 1,
             transport: self.transport,
             events: None,
             run_id: None,
+            traceparent: self.traceparent,
         };
         let mut results = Vec::with_capacity(self.routes.len());
         for route in self.routes {
@@ -840,6 +886,218 @@ impl RouteLatencyGrant {
             (None, None) => a.id.cmp(&b.id),
         });
         Ok(results)
+    }
+}
+
+/// Single-use authorization for measuring against an explicit `peer serve` endpoint.
+pub struct PeerMeasureGrant {
+    target: ProbeTarget,
+    size: u32,
+    private: bool,
+    loaded_latency: bool,
+    ip_family: IpFamily,
+    direction: TransferDirection,
+    streams: u8,
+    policy: ProbePolicy,
+    transport: TransportConfig,
+    events: Option<EventSink>,
+    run_id: Option<String>,
+    traceparent: Option<String>,
+    deadline: Instant,
+}
+
+impl PeerMeasureGrant {
+    pub fn new(
+        target: ProbeTarget,
+        size: u32,
+        private: bool,
+        policy: ProbePolicy,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        if !target.is_origin_root() {
+            return Err("--peer URL must point to the origin root (no path suffix)".into());
+        }
+        payload(size).map_err(|e| e.to_string())?;
+        if duration.is_zero() || duration > Duration::from_secs(120) {
+            return Err("Peer grant outside the 1–120000 ms window".into());
+        }
+        Ok(Self {
+            target,
+            size,
+            private,
+            loaded_latency: false,
+            ip_family: IpFamily::Auto,
+            direction: TransferDirection::Both,
+            streams: 1,
+            policy,
+            transport: TransportConfig::default(),
+            events: None,
+            run_id: None,
+            traceparent: None,
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn with_ip_family(mut self, ip_family: IpFamily) -> Self {
+        self.ip_family = ip_family;
+        self
+    }
+
+    pub fn with_direction(mut self, direction: TransferDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    pub fn with_streams(mut self, streams: u8) -> Result<Self, String> {
+        if !(1..=MAX_STREAMS).contains(&streams) {
+            return Err(format!("Stream count must be between 1 and {MAX_STREAMS}"));
+        }
+        self.streams = streams;
+        Ok(self)
+    }
+
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_events(mut self, events: EventSink, run_id: String) -> Self {
+        self.events = Some(events);
+        self.run_id = Some(run_id);
+        self
+    }
+
+    pub fn with_traceparent(mut self, traceparent: String) -> Result<Self, String> {
+        let parsed = W3cTraceparent::parse(&traceparent)?;
+        self.traceparent = Some(parsed.as_str().to_owned());
+        Ok(self)
+    }
+
+    pub fn with_loaded_latency(mut self, enabled: bool) -> Self {
+        self.loaded_latency = enabled;
+        self
+    }
+
+    pub async fn run(self, progress: watch::Sender<Progress>) -> Result<Measurement, String> {
+        if self.deadline <= Instant::now() {
+            return Err("Peer grant expired".into());
+        }
+        progress.send_replace(Progress::default());
+        let options = RunOptions {
+            ip_family: self.ip_family,
+            direction: self.direction,
+            streams: self.streams,
+            transport: self.transport,
+            events: self.events,
+            run_id: self.run_id,
+            traceparent: self.traceparent,
+        };
+        let fut = wirepulse_engine::measure_peer(
+            &self.target,
+            self.size,
+            self.private,
+            self.loaded_latency,
+            self.policy,
+            options,
+            progress.clone(),
+        );
+        let outcome = match tokio::time::timeout_at(self.deadline.into(), fut).await {
+            Ok(res) => res,
+            Err(_elapsed) => {
+                progress.send_modify(Progress::deadline_expired);
+                return Err(progress.borrow().status.clone());
+            }
+        };
+        outcome.map_err(|err| {
+            let last = progress.borrow();
+            if last.phase == "error" {
+                last.status.clone()
+            } else {
+                err.to_string()
+            }
+        })
+    }
+}
+
+/// Single-use authorization for one bounded, credential-free SSE cadence probe.
+pub struct SseGrant {
+    target: ProbeTarget,
+    max_events: u16,
+    ip_family: IpFamily,
+    policy: ProbePolicy,
+    transport: TransportConfig,
+    traceparent: Option<String>,
+    privacy: bool,
+    deadline: Instant,
+}
+
+impl SseGrant {
+    pub fn new(
+        target: ProbeTarget,
+        max_events: u16,
+        ip_family: IpFamily,
+        policy: ProbePolicy,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_SSE_EVENTS).contains(&max_events) {
+            return Err(format!(
+                "SSE max_events must be between 1 and {MAX_SSE_EVENTS}"
+            ));
+        }
+        if duration.is_zero() || duration > MAX_SSE_DURATION {
+            return Err("SSE grant outside the 1–30000 ms window".into());
+        }
+        Ok(Self {
+            target,
+            max_events,
+            ip_family,
+            policy,
+            transport: TransportConfig::default(),
+            traceparent: None,
+            privacy: false,
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_traceparent(mut self, traceparent: String) -> Result<Self, String> {
+        let parsed = W3cTraceparent::parse(&traceparent)?;
+        self.traceparent = Some(parsed.as_str().to_owned());
+        Ok(self)
+    }
+
+    pub fn with_privacy(mut self, privacy: bool) -> Self {
+        self.privacy = privacy;
+        self
+    }
+
+    pub async fn run(self) -> Result<SseReport, String> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("SSE grant expired".into());
+        }
+        let opts = SseOptions {
+            max_events: self.max_events,
+            ip_family: self.ip_family,
+            policy: self.policy,
+            transport: self.transport,
+            traceparent: self.traceparent,
+            privacy: self.privacy,
+            timeout: remaining,
+        };
+        match tokio::time::timeout_at(
+            self.deadline.into(),
+            wirepulse_engine::probe_sse(&self.target, &opts),
+        )
+        .await
+        {
+            Ok(report) => Ok(report),
+            Err(_elapsed) => Err("SSE deadline expired".into()),
+        }
     }
 }
 
@@ -1142,6 +1400,100 @@ mod tests {
         assert!(matches!(
             expired.run().await,
             Err(msg) if msg == "Route latency grant expired"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streams_traceparent_peer_and_sse_grants_enforce_bounds_before_io() -> Result<(), String>
+    {
+        let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let g = Grant::new(25, true, false, Duration::from_secs(5))?
+            .with_streams(4)?
+            .with_traceparent(valid_tp.into())?;
+        assert_eq!(g.streams, 4);
+        assert_eq!(g.traceparent.as_deref(), Some(valid_tp));
+        assert!(
+            Grant::new(25, true, false, Duration::from_secs(5))?
+                .with_streams(0)
+                .is_err()
+        );
+        assert!(
+            Grant::new(25, true, false, Duration::from_secs(5))?
+                .with_streams(MAX_STREAMS + 1)
+                .is_err()
+        );
+        assert!(
+            Grant::new(25, true, false, Duration::from_secs(5))?
+                .with_traceparent("bad".into())
+                .is_err()
+        );
+
+        let policy = ProbePolicy {
+            allow_local: true,
+            allow_insecure_http: true,
+        };
+        let bad_peer_path = ProbeTarget::parse("http://127.0.0.1:9000/sub", None, policy)?;
+        assert!(
+            PeerMeasureGrant::new(bad_peer_path, 25, true, policy, Duration::from_secs(5)).is_err()
+        );
+        let ok_peer = ProbeTarget::parse("http://127.0.0.1:9000/", None, policy)?;
+        assert!(
+            PeerMeasureGrant::new(ok_peer.clone(), 26, true, policy, Duration::from_secs(5))
+                .is_err()
+        );
+        assert!(PeerMeasureGrant::new(ok_peer.clone(), 25, true, policy, Duration::ZERO).is_err());
+        let mut peer_grant =
+            PeerMeasureGrant::new(ok_peer, 25, true, policy, Duration::from_secs(5))?
+                .with_streams(2)?
+                .with_traceparent(valid_tp.into())?
+                .with_loaded_latency(true);
+        peer_grant.deadline = Instant::now();
+        let (tx, _) = watch::channel(Progress::default());
+        assert!(matches!(
+            peer_grant.run(tx).await,
+            Err(msg) if msg == "Peer grant expired"
+        ));
+
+        let sse_target = ProbeTarget::parse("http://127.0.0.1:9000/__sse", None, policy)?;
+        assert!(
+            SseGrant::new(
+                sse_target.clone(),
+                0,
+                IpFamily::V4,
+                policy,
+                Duration::from_secs(5)
+            )
+            .is_err()
+        );
+        assert!(
+            SseGrant::new(
+                sse_target.clone(),
+                MAX_SSE_EVENTS + 1,
+                IpFamily::V4,
+                policy,
+                Duration::from_secs(5)
+            )
+            .is_err()
+        );
+        assert!(
+            SseGrant::new(
+                sse_target.clone(),
+                5,
+                IpFamily::V4,
+                policy,
+                Duration::from_secs(31)
+            )
+            .is_err()
+        );
+        let mut sse_grant =
+            SseGrant::new(sse_target, 5, IpFamily::V4, policy, Duration::from_secs(5))?
+                .with_traceparent(valid_tp.into())?
+                .with_privacy(true);
+        sse_grant.deadline = Instant::now();
+        assert!(matches!(
+            sse_grant.run().await,
+            Err(msg) if msg == "SSE grant expired"
         ));
         Ok(())
     }

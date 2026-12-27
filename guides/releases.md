@@ -6,13 +6,22 @@ This guide summarizes every published release and major `main` source milestone 
 
 | Build / Milestone | Date | Git ref | Distribution | Highlights |
 | --- | --- | --- | --- | --- |
-| **v1.4.0 (Latest published release)** | 2026-12-26 | `v1.4.0` | GitHub Release, Homebrew, Scoop | Apple `networkQuality`-style RPM responsiveness & Waveform bufferbloat grading (`A+`–`F`), directional `--download-only`/`--upload-only` runs, offline `history stats` + 8th MCP tool `speed_stats` with operator `--privacy` floor, opt-in `routes --probe` (`RouteLatencyGrant`), and bounded `--watch`/`--iterations` soak runs; 19 verified release assets |
+| **v1.5.0 (Latest published release)** | 2026-12-27 | `v1.5.0` | GitHub Release, Homebrew, Scoop | Multi-stream parallel transfers (`--streams 1..=8`), opt-in W3C `traceparent` + `0600` `--trace-file`, zero-dependency `--prometheus` OpenMetrics export, streaming SSE cadence & proxy-buffering probe (`sse <URL>`, 9th MCP tool `sse_probe`), and foreground TTL-bounded LAN/Tailscale `peer serve` + `run --peer`; 19 verified release assets |
+| **v1.4.0** | 2026-12-26 | `c9d5cd8` (`v1.4.0`) | GitHub Release, Homebrew, Scoop | Apple `networkQuality`-style RPM responsiveness & Waveform bufferbloat grading (`A+`–`F`), directional `--download-only`/`--upload-only` runs, offline `history stats` + 8th MCP tool `speed_stats` with operator `--privacy` floor, opt-in `routes --probe` (`RouteLatencyGrant`), and bounded `--watch`/`--iterations` soak runs; 19 verified release assets |
 | **v1.3.0** | 2026-12-25 | `bb2f941` (`v1.3.0`) | GitHub Release, Homebrew, Scoop | Agent `models list`/`refresh`/`verify`, `wirepulse mcp` stdio server (7 tools), `CatalogRefreshGrant` + `ModelFilter` SDK, `agent_model_probe` example, `-14.7%` binary footprint (`5.92 MB` macOS arm64), `0 Hz` idle TUI, `opentui-term-abi` 0.39.1 (26 C-ABI symbols), all-mode media & animated demo, SDK/MCP/privacy guides, 19 verified release assets |
 | **v1.2 source milestone** | 2026-12-22 – 2026-12-24 | `5865f81`..`bd77e97` | Included in `v1.3.0` | `0–100` `transport_qos`, `p95`/`p99`/loss/reconnects (30 samples), opt-in `--hops`, `--targets-json`, read-only `--harness`, `N` Providers/Models TUI overlay, `budget_preview` example (`#1`), Themes guide, `--color` over `NO_COLOR` fix |
 | **v1.1 source milestone** | 2026-12-20 – 2026-12-21 | `a89e7d0`..`3b28910` | Included in `v1.3.0` | Credential-free `wirepulse probe` with DNS/TCP/TLS/HDR phase split, single-resolve SSRF pinning, `doctor --agent-env`/`--dual-stack`/`--loopback-port`, UTC `http_step` streaming, explicit `--proxy`/`--ca-cert` seam, CI/SLA guide |
 | **v1.0.0** | 2026-12-19 | `30d3c28` (`v1.0.0`) | GitHub Release, crates.io, Homebrew, Scoop | Interactive OpenTUI dashboard (`40×12` to widescreen braille), 8 WCAG AA themes, explicit `25/50/100` MB presets, Cloudflare + 6 regional routes, `--loaded-latency`, manual-save SQLite history, CI/SLA gates, 19 verified release assets |
 
-## v1.4.0 (`v1.4.0`, 2026-12-26 — Latest Published Release)
+## v1.5.0 (`v1.5.0`, 2026-12-27 — Latest Published Release)
+
+- **Multi-stream parallel transfers (`--streams 1..=8`):** Divides fixed `25/50/100` MB payload budgets across concurrent HTTP streams without increasing total bytes transferred (`Grant::with_streams`).
+- **Opt-in W3C Trace Context (`--traceparent`, `--trace-file`):** Propagates validated `traceparent` headers across `run`, `probe`, `models verify`, `routes --probe`, and `sse`, stamps `trace_id` on diagnostics and `http_step` events, and optionally writes an atomic `0600` JSON trace receipt (blocked under `--no-save`).
+- **Prometheus / OpenMetrics export (`--prometheus`):** Zero-dependency OpenMetrics text output on `run`, `history stats`, `probe`, and `sse`, honoring `--privacy`.
+- **Streaming SSE cadence & proxy-buffering probe (`sse <URL>`, MCP `sse_probe`):** Measures time-to-first-event (`ttfe_ms`), inter-event jitter, compression, and reverse-proxy buffering ratios with SSRF IP pinning, bounded budgets, constant-space parsing, and zero body retention.
+- **Foreground TTL-bounded LAN/Tailscale peer (`peer serve`, `run --peer <URL>`):** Loopback-default peer server (`--allow-lan` opt-in, `10..=600 s` TTL, `1..=200` requests, `100 MB` cap) supporting `--loaded-latency` and multi-stream runs.
+
+## v1.4.0 (`c9d5cd8`, 2026-12-26)
 
 - **RPM responsiveness and Waveform bufferbloat grading:** Added `compute_responsiveness`, `BufferbloatGrade` (`A+`–`F`), and `ResponsivenessRating` (`High`/`Medium`/`Low`) to `wirepulse-core`, `Insights`, JSON/pretty CLI output, and history reports.
 - **Directional runs (`--download-only`, `--upload-only`):** Added `TransferDirection`, `Grant::with_direction`, SLA conflict checks, and directional SQLite diagnostics validation.

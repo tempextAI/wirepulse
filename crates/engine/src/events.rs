@@ -87,6 +87,8 @@ pub struct HttpStepEvent {
     pub bytes: u64,
     pub duration_ms: f64,
     pub proxied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     pub error_class: Option<ErrorClass>,
 }
 
@@ -101,6 +103,7 @@ pub(crate) struct EventEmitter {
     started: Instant,
     private: bool,
     proxied: bool,
+    trace_id: Option<String>,
 }
 
 /// Input parameters for emitting a single redacted `http_step` record.
@@ -127,7 +130,13 @@ impl EventEmitter {
             started: Instant::now(),
             private,
             proxied,
+            trace_id: None,
         }
+    }
+
+    pub(crate) fn with_trace_id(mut self, trace_id: Option<String>) -> Self {
+        self.trace_id = trace_id;
+        self
     }
 
     pub(crate) fn emit(&self, record: StepRecord<'_>) {
@@ -153,6 +162,7 @@ impl EventEmitter {
             bytes: record.bytes,
             duration_ms,
             proxied: self.proxied,
+            trace_id: self.trace_id.clone(),
             error_class: record.error_class,
         };
         // Non-blocking: drop excess events rather than delaying measurement I/O.

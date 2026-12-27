@@ -11,7 +11,7 @@ use crate::{
         ProbePresetArg, SaveMode, Settings,
     },
     probe::{self, ProbeArgs},
-    report,
+    report, trace_file,
 };
 use serde_json::{Value, json};
 use std::{
@@ -382,6 +382,7 @@ pub(crate) struct VerifyRequest<'a> {
     pub refresh: bool,
     pub allow_local: bool,
     pub allow_insecure_http: bool,
+    pub traceparent: Option<&'a str>,
 }
 
 fn resolve_verify_targets(
@@ -506,10 +507,13 @@ pub(crate) async fn execute_verify(
     enrich_targets_from_catalog(&mut targets, &catalog);
 
     let timeout = settings.timeout.min(Duration::from_secs(60));
-    let grant = ProbeGrant::new(targets, req.count, settings.ip_family, policy, timeout)?
+    let mut grant = ProbeGrant::new(targets, req.count, settings.ip_family, policy, timeout)?
         .with_transport(settings.transport.clone())
         .with_privacy(settings.private)
         .with_hops(req.hops);
+    if let Some(tp) = req.traceparent {
+        grant = grant.with_traceparent(tp.to_owned())?;
+    }
     let mut probe_report = grant.run().await?;
     if settings.private {
         probe_report.redact();
@@ -525,9 +529,10 @@ async fn run_verify(
     format: Format,
 ) -> Result<ExitCode> {
     let policy = ProbePolicy {
-        allow_local: cmd.allow_local,
-        allow_insecure_http: cmd.allow_insecure_http,
+        allow_local: args.allow_local,
+        allow_insecure_http: args.allow_insecure_http,
     };
+    let traceparent = trace_file::resolve_traceparent(args)?;
     let filter = cmd.filter.to_filter();
     let req = VerifyRequest {
         targets: &cmd.targets,
@@ -539,8 +544,9 @@ async fn run_verify(
         count: cmd.count,
         hops: cmd.hops,
         refresh: cmd.refresh,
-        allow_local: cmd.allow_local,
-        allow_insecure_http: cmd.allow_insecure_http,
+        allow_local: args.allow_local,
+        allow_insecure_http: args.allow_insecure_http,
+        traceparent: traceparent.as_deref(),
     };
     if args.dry_run {
         let preview = verify_dry_run_payload(&req, settings, policy)?;
@@ -572,9 +578,15 @@ async fn run_verify(
     if args.offline {
         return crate::denied(args, "Offline mode forbids endpoint and model verification");
     }
+    if args.no_save && args.trace_file.is_some() {
+        return crate::denied(args, "--no-save forbids writing --trace-file");
+    }
 
     let (probe_report, verified, catalog_refreshed) =
         execute_verify(&req, settings, policy).await?;
+    if let (Some(path), Some(tp)) = (args.trace_file.as_deref(), traceparent.as_deref()) {
+        trace_file::write_trace_file(path, tp, "models verify", None)?;
+    }
     let assertions = probe::evaluate_probe_sla(&probe_report, &args.sla);
     let transport_all_ok = probe_report.results.iter().all(|r| r.transport_ok);
     let sla_ok = assertions.as_ref().is_none_or(|a| a.passed);
