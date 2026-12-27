@@ -774,3 +774,76 @@ fn directional_retry_diagnostics_accept_valid_upload_fallback_and_reject_tampere
     assert_eq!(accepted.prior_upload_bytes, 20_000_000);
     Ok(())
 }
+
+#[test]
+fn prepare_filter_and_multistream_diagnostics_respect_bounds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("multi.db");
+    let _ = History::open(&path)?;
+    let conn = Connection::open(&path)?;
+    let bad_filter = Filter {
+        since: Some("not-a-timestamp".into()),
+        ..Filter::default()
+    };
+    assert!(prepare_filter(&conn, &bad_filter).is_err());
+
+    // 4-stream peer upload allows up to 4 * BASE_REPLY_BYTES echo reply, not 5 * BASE_REPLY_BYTES.
+    let valid_peer_multi = serde_json::json!({
+        "download_ms": 200.0,
+        "upload_ms": 150.0,
+        "echo_bytes": BASE_REPLY_BYTES * 4,
+        "retry": false,
+        "prior_download_bytes": 0,
+        "prior_upload_bytes": 0,
+        "loaded": null,
+        "streams": 4
+    })
+    .to_string();
+    let oversized_peer_multi = serde_json::json!({
+        "download_ms": 200.0,
+        "upload_ms": 150.0,
+        "echo_bytes": BASE_REPLY_BYTES * 4 + 1,
+        "retry": false,
+        "prior_download_bytes": 0,
+        "prior_upload_bytes": 0,
+        "loaded": null,
+        "streams": 4
+    })
+    .to_string();
+    // 3-stream fallback retry with non-16KiB-multiple partial upload bytes is accepted.
+    let valid_multi_retry = serde_json::json!({
+        "download_ms": 400.0,
+        "upload_ms": 300.0,
+        "echo_bytes": BASE_REPLY_BYTES * 3,
+        "retry": true,
+        "prior_download_bytes": 25_000_000,
+        "prior_upload_bytes": 3_333_334,
+        "loaded": null,
+        "streams": 3
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO results(tested_at,ping_ms,jitter_ms,download_mbps,upload_mbps,down_mb,up_mb,server,diagnostics) VALUES
+         ('2026-12-26 10:00', 5.0, 0.5, 900.0, 800.0, 25, 10, 'peer', ?1),
+         ('2026-12-26 10:01', 5.0, 0.5, 900.0, 800.0, 25, 10, 'peer', ?2),
+         ('2026-12-26 10:02', 18.0, 1.0, 480.0, 145.0, 25, 10, 'nbg1-speed.hetzner.com / speedtest.cesnet.cz', ?3)",
+        rusqlite::params![valid_peer_multi, oversized_peer_multi, valid_multi_retry],
+    )?;
+    drop(conn);
+
+    let (_, rows) = read(&path, 10, false)?;
+    assert_eq!(rows.len(), 3);
+    let r_retry = rows
+        .first()
+        .and_then(|r| r.data.diagnostics.as_ref())
+        .ok_or("valid 3-stream retry diagnostics rejected")?;
+    assert_eq!(r_retry.streams, Some(3));
+    assert_eq!(r_retry.prior_upload_bytes, 3_333_334);
+    assert!(rows.get(1).is_some_and(|r| r.data.diagnostics.is_none()));
+    let r_peer = rows
+        .get(2)
+        .and_then(|r| r.data.diagnostics.as_ref())
+        .ok_or("valid 4-stream peer diagnostics rejected")?;
+    assert_eq!(r_peer.echo_bytes, BASE_REPLY_BYTES * 4);
+    Ok(())
+}

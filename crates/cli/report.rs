@@ -2,13 +2,14 @@ use crate::{
     Result,
     history::{self, Filter, Run},
     options::{Format, Settings},
+    prometheus,
     quality::{self, HistoryStats, Insights, Ranges},
     sla::{Assertions, Thresholds},
 };
 use serde_json::{Value, json};
 use wirepulse_core::{
-    HttpStepEvent, ProxyMode, Route, THEMES, TransferDirection, now_utc_rfc3339_ms,
-    proxy_env_present, redacted_proxy_url,
+    HttpStepEvent, ProbeTarget, ProxyMode, Route, THEMES, TransferDirection, now_utc_rfc3339_ms,
+    proxy_env_present, redacted_proxy_url, trace_id_from_raw,
 };
 
 pub fn json_line(value: &Value) -> Result<()> {
@@ -187,9 +188,16 @@ pub fn preview(
     settings: &Settings,
     direction: TransferDirection,
     watch: Option<(u64, u16)>,
+    streams: u8,
+    peer: Option<&ProbeTarget>,
+    traceparent: Option<&str>,
 ) -> Result<()> {
     let route = settings.route;
-    let (raw_down, raw_up) = route.payload(settings.size)?;
+    let (raw_down, raw_up) = if peer.is_some() {
+        wirepulse_core::payload(settings.size)?
+    } else {
+        route.payload(settings.size)?
+    };
     let down = if direction.includes_download() {
         raw_down
     } else {
@@ -200,7 +208,7 @@ pub fn preview(
     } else {
         0
     };
-    let retry = if settings.fallback {
+    let retry = if settings.fallback && peer.is_none() {
         let alternate = wirepulse_core::Route::Nuremberg;
         let (alt_down, alt_up) = alternate.payload(settings.size)?;
         let r_down = if direction.includes_download() {
@@ -224,9 +232,15 @@ pub fn preview(
     } else {
         0
     };
+    let (route_id, download_host, upload_host) = if let Some(p) = peer {
+        ("peer", p.host.as_str(), p.host.as_str())
+    } else {
+        (route.id(), route.download_host(), route.upload_host())
+    };
     let mut doc = json!({"ok":true,"dry_run":true,"direction":direction.as_str(),
+        "streams":streams,
         "down_mb":down,"up_mb":up,"fallback":settings.fallback,"saved":false,
-        "route":route.id(), "download_host":route.download_host(), "upload_host":route.upload_host(),
+        "route":route_id, "download_host":download_host, "upload_host":upload_host,
         "payload_mb":down + up, "possible_retry":retry, "echo_possible":false,
         "loaded_latency":settings.loaded_latency, "max_extra_probes_per_direction":probes,
         "ip_family":settings.ip_family.as_str(),
@@ -236,20 +250,26 @@ pub fn preview(
         "ca_certs_count":settings.transport.ca_certs.len(),
         "use_env_ca":settings.transport.use_env_ca,
         "traffic_note":"Payload excludes headers, metadata, probes, retry and reply traffic"});
-    if let Some((interval_secs, iterations)) = watch
-        && let Some(map) = doc.as_object_mut()
-    {
-        let iters = u64::from(iterations);
-        map.insert(
-            "watch".into(),
-            json!({
-                "interval_secs": interval_secs,
-                "iterations": iterations,
-                "total_down_mb": u64::from(down) * iters,
-                "total_up_mb": u64::from(up) * iters,
-                "total_payload_mb": u64::from(down + up) * iters,
-            }),
-        );
+    if let Some(map) = doc.as_object_mut() {
+        if let Some(p) = peer {
+            map.insert("peer".into(), json!(p.url));
+        }
+        if let Some(tid) = trace_id_from_raw(traceparent) {
+            map.insert("trace_id".into(), json!(tid));
+        }
+        if let Some((interval_secs, iterations)) = watch {
+            let iters = u64::from(iterations);
+            map.insert(
+                "watch".into(),
+                json!({
+                    "interval_secs": interval_secs,
+                    "iterations": iterations,
+                    "total_down_mb": u64::from(down) * iters,
+                    "total_up_mb": u64::from(up) * iters,
+                    "total_payload_mb": u64::from(down + up) * iters,
+                }),
+            );
+        }
     }
     json_line(&doc)
 }
@@ -275,6 +295,9 @@ pub fn history_stats(
     }
     use std::io::Write;
     let mut out = std::io::stdout().lock();
+    if format == Format::Prometheus {
+        return prometheus::write_history_stats(&mut out, &stats, settings.private);
+    }
     if format == Format::Csv {
         writeln!(out, "metric,count,min,p50,p95,max,mean,stddev")?;
         for (name, metric) in [
@@ -574,6 +597,11 @@ pub fn result_with_header(
 ) -> Result<bool> {
     let assertions: Option<Assertions> = sla.any().then(|| sla.evaluate(Some(row)));
     let passed = assertions.as_ref().is_none_or(|a| a.passed);
+    if format == Format::Prometheus {
+        let mut out = std::io::stdout().lock();
+        prometheus::write_run(&mut out, row, settings, assertions.as_ref())?;
+        return Ok(passed);
+    }
     if matches!(format, Format::Simple | Format::Csv) {
         let mut out = std::io::stdout().lock();
         if include_header {
@@ -879,6 +907,7 @@ mod tests {
             bytes: 0,
             duration_ms: 1.5,
             proxied: false,
+            trace_id: None,
             error_class: None,
         })?;
         stream_cancelled(130, "0123456789abcdef", 15.0)?;

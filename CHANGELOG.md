@@ -5,6 +5,21 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-27
+
+### Added
+
+- **Multi-stream parallel transfers (`--streams 1..=8`, `Grant::with_streams`):** Split the fixed `25/50/100` MB download and upload payload budgets across 1–8 concurrent HTTP streams on one-shot runs without increasing transferred bytes, with stream-scaled reply budgets and accurate partial-byte accounting on fallback.
+- **Opt-in W3C Trace Context propagation (`--traceparent`, `--trace-file`, `W3cTraceparent`):** Validate and attach W3C `traceparent` headers across `run`, `probe`, `models verify`, `routes --probe`, and `sse`, propagate `trace_id` to diagnostics and `http_step` NDJSON events, and optionally write an atomic mode-`0600` JSON trace receipt (blocked under `--no-save`).
+- **Zero-dependency Prometheus / OpenMetrics exposition (`--prometheus` / `--format prometheus`):** Emit OpenMetrics text directly from `run`, `history stats`, `probe`, and `sse` with `--privacy` redaction and zero extra crate dependencies.
+- **Credential-free streaming SSE cadence and proxy-buffering probe (`wirepulse sse <URL>`, `SseGrant`):** Measure time-to-first-event (`ttfe_ms`), inter-event jitter, compression, and reverse-proxy buffering ratios on streaming SSE endpoints with SSRF IP pinning, bounded byte/event/duration budgets, constant-space scanning, and zero event-body retention. Also exposed as the 9th stdio MCP tool `sse_probe` (gated by `--allow-probes`).
+- **Foreground TTL-bounded LAN/Tailscale peer (`wirepulse peer serve`, `run --peer <URL>`, `PeerListener`, `PeerMeasureGrant`):** Bind a short-lived local speed-test server (`127.0.0.1` default, `--allow-lan` opt-in, `10..=600 s` TTL, `1..=200` requests, `100 MB` cap, origin-root verification) and measure throughput plus optional `--loaded-latency` directly against it.
+
+### Fixed
+
+- **Static SQL filter parameterization (`history`):** Replaced dynamic SQL `WHERE` formatting in `history` queries with static parameterized statements.
+- **Zero-byte stream guard and upload drain (`wirepulse-engine`):** Guarded `bytes == 0` in multi-stream chunking and drained final `upload_multi` tasks cleanly before completion.
+
 ## [1.4.0] - 2026-12-26
 
 ### Added

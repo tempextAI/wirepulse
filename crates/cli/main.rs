@@ -5,14 +5,19 @@ mod history;
 mod mcp;
 mod models_cmd;
 mod options;
+mod peer_cmd;
 mod probe;
+mod prometheus;
 mod quality;
 mod report;
 mod routes;
 mod sla;
+mod sse_cmd;
 mod support;
+mod trace_file;
 #[cfg(feature = "tui")]
 mod ui;
+mod validate;
 
 use crate::{
     history::{Filter, History, Run},
@@ -28,8 +33,8 @@ use std::{
 };
 use tokio::sync::watch;
 use wirepulse_core::{
-    AgentEnvReport, Grant, MAX_CA_CERT_FILES, MAX_LOOPBACK_PORTS, Route, VERSION,
-    inspect_agent_env, inspect_dual_stack, new_run_id, proxy_env_present,
+    AgentEnvReport, Grant, PeerMeasureGrant, ProbePolicy, ProbeTarget, VERSION, inspect_agent_env,
+    inspect_dual_stack, new_run_id, proxy_env_present,
 };
 
 #[derive(Debug)]
@@ -169,262 +174,8 @@ fn denied(args: &Options, message: &str) -> Result<ExitCode> {
     Ok(ExitCode::from(3))
 }
 
-fn check_transport_and_doctor(
-    args: &Options,
-    is_doctor: bool,
-    is_probe: bool,
-    is_models: bool,
-    is_mcp: bool,
-    is_one_shot: bool,
-) -> Result<()> {
-    if args.proxy.is_some() && args.use_env_proxy {
-        return Err("Choose --proxy or --use-env-proxy, not both".into());
-    }
-    if args.ca_cert.len() > MAX_CA_CERT_FILES {
-        return Err(format!("At most {MAX_CA_CERT_FILES} --ca-cert files are permitted").into());
-    }
-    if args.loopback_port.len() > MAX_LOOPBACK_PORTS {
-        return Err(
-            format!("At most {MAX_LOOPBACK_PORTS} --loopback-port values are permitted").into(),
-        );
-    }
-    if (args.agent_env || args.dual_stack || !args.loopback_port.is_empty()) && !is_doctor {
-        return Err("--agent-env, --dual-stack and --loopback-port apply only to doctor".into());
-    }
-    let has_transport =
-        args.proxy.is_some() || args.use_env_proxy || !args.ca_cert.is_empty() || args.use_env_ca;
-    let allowed_none = args.command.is_none() && args.history.is_none() && !args.man;
-    let is_tui_launch = allowed_none
-        && !args.cli
-        && !args.dry_run
-        && !is_doctor
-        && matches!(args.output.chosen(), None | Some(Format::Tui));
-    if let Some(feed) = &args.targets_json {
-        if !is_probe && !is_models && !is_tui_launch {
-            return Err(
-                "--targets-json applies only to probe, models, or the interactive dashboard".into(),
-            );
-        }
-        if !is_probe && !is_models && feed.as_os_str() == "-" {
-            return Err(
-                "--targets-json - (stdin) cannot be used with the interactive dashboard; pass a JSON file path"
-                    .into(),
-            );
-        }
-    }
-    if args.harness.is_some() && !is_probe && !is_models && !is_tui_launch {
-        return Err("--harness applies only to probe, models, or the interactive dashboard".into());
-    }
-    if has_transport
-        && !is_doctor
-        && !is_probe
-        && !is_models
-        && !is_mcp
-        && !is_one_shot
-        && !allowed_none
-        && !matches!(
-            args.command,
-            Some(Action::Run | Action::Routes { .. } | Action::Config { .. })
-        )
-    {
-        return Err(
-            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, routes, probe, models, mcp, doctor and config"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-fn check_route_and_sla(
-    args: &Options,
-    is_one_shot: bool,
-    is_history: bool,
-    is_prune: bool,
-    is_probe_like: bool,
-) -> Result<()> {
-    if args.sla.any() && (!is_one_shot && !is_history && !is_probe_like || is_prune) {
-        return Err(
-            "Threshold assertions apply only to one-shot runs, probes, models verify and history"
-                .into(),
-        );
-    }
-    if is_probe_like
-        && (args.sla.min_down.is_some()
-            || args.sla.min_up.is_some()
-            || args.sla.max_loaded_delta.is_some())
-    {
-        return Err(
-            "--min-down, --min-up and --max-loaded-delta apply only to speed tests and history"
-                .into(),
-        );
-    }
-    if args.loaded_latency
-        && (args.fallback
-            || args.route.unwrap_or_default() != Route::Cloudflare
-            || args.doctor
-            || args.history.is_some()
-            || !matches!(args.command, None | Some(Action::Run)))
-    {
-        return Err("--loaded-latency needs a direct Cloudflare test without --fallback".into());
-    }
-    if let Some(route) = args.route {
-        if args.fallback && route != Route::Cloudflare {
-            return Err("Choose a regional --route or --fallback, not both".into());
-        }
-        if args.doctor
-            || is_prune
-            || !matches!(
-                args.command,
-                None | Some(
-                    Action::Run
-                        | Action::Routes { .. }
-                        | Action::History { .. }
-                        | Action::Config { .. }
-                )
-            )
-        {
-            return Err("--route applies only to tests, route previews, history and config".into());
-        }
-    }
-    Ok(())
-}
-
-fn check_measurement(args: &Options) -> Result<()> {
-    args.sla.validate()?;
-    if args.ipv4 && args.ipv6 {
-        return Err("Choose --ipv4 or --ipv6, not both".into());
-    }
-    if args.download_only && args.upload_only {
-        return Err("Choose --download-only or --upload-only, not both".into());
-    }
-    if args.download_only && args.sla.min_up.is_some() {
-        return Err("--min-up cannot be used with --download-only".into());
-    }
-    if args.upload_only && args.sla.min_down.is_some() {
-        return Err("--min-down cannot be used with --upload-only".into());
-    }
-    let is_history = args.history.is_some()
-        || matches!(args.command, Some(Action::History { action: None, .. }));
-    let is_stats = matches!(
-        args.command,
-        Some(Action::History {
-            action: Some(HistoryAction::Stats { .. }),
-            ..
-        })
-    );
-    let is_prune = matches!(
-        args.command,
-        Some(Action::History {
-            action: Some(HistoryAction::Prune { .. }),
-            ..
-        })
-    );
-    if let Some(Action::History {
-        limit: Some(_),
-        action: Some(HistoryAction::Prune { .. }),
-    }) = args.command.as_ref()
-    {
-        return Err("Do not pass a row limit to history prune".into());
-    }
-    if let Some(Action::History {
-        limit: Some(_),
-        action: Some(HistoryAction::Stats { limit: Some(_) }),
-    }) = args.command.as_ref()
-    {
-        return Err(
-            "Specify either `history <N> stats` or `history stats --limit <N>`, not both".into(),
-        );
-    }
-    let format = args.output.chosen();
-    let is_doctor = args.doctor || matches!(args.command, Some(Action::Doctor));
-    let is_probe = matches!(args.command, Some(Action::Probe { .. }));
-    let is_models = matches!(args.command, Some(Action::Models(_)));
-    let is_models_verify = matches!(
-        args.command,
-        Some(Action::Models(ref cmd)) if matches!(cmd.action, Some(crate::options::ModelsAction::Verify(_)))
-    );
-    let is_mcp = matches!(args.command, Some(Action::Mcp(_)));
-    let is_one_shot = !args.man
-        && (args.cli
-            || matches!(args.command, Some(Action::Run))
-            || (args.command.is_none()
-                && args.history.is_none()
-                && !args.doctor
-                && (args.dry_run || format.is_some_and(|f| f != Format::Tui))));
-    if args.iterations.is_some() && args.watch.is_none() {
-        return Err("Use --iterations together with --watch".into());
-    }
-    if args.watch.is_some() && !is_one_shot {
-        return Err("--watch applies only to one-shot speed tests (`run` or `--cli`)".into());
-    }
-    if (args.download_only || args.upload_only) && !is_one_shot {
-        return Err(
-            "--download-only and --upload-only apply only to one-shot speed tests (`run` or `--cli`)"
-                .into(),
-        );
-    }
-    check_transport_and_doctor(args, is_doctor, is_probe, is_models, is_mcp, is_one_shot)?;
-    if args.stream && ((!is_one_shot && !is_probe) || format != Some(Format::Ndjson)) {
-        return Err("--stream requires --ndjson on a one-shot run or probe".into());
-    }
-    if (args.since.is_some() || args.until.is_some() || args.offset > 0) && !is_history && !is_stats
-    {
-        return Err("--since, --until and --offset apply only to history".into());
-    }
-    if args.csv_full && !is_history {
-        return Err("--csv-full applies only to history list".into());
-    }
-    if args.csv_full && format != Some(Format::Csv) {
-        return Err("--csv-full requires --csv".into());
-    }
-    check_route_and_sla(
-        args,
-        is_one_shot,
-        is_history,
-        is_prune,
-        is_probe || is_models_verify,
-    )
-}
-
-fn check_modes(args: &Options) -> Result<()> {
-    // Global flags on opposite sides of a subcommand can bypass Clap conflicts.
-    if args.save && args.no_save {
-        return Err("Choose --save or --no-save, not both".into());
-    }
-    if args.privacy && args.no_privacy {
-        return Err("Choose --privacy or --no-privacy, not both".into());
-    }
-    if args.color && args.no_color {
-        return Err("Choose --color or --no-color, not both".into());
-    }
-    if args.unicode && args.no_unicode {
-        return Err("Choose --unicode or --no-unicode, not both".into());
-    }
-    if args.output.count() > 1 {
-        return Err("Choose only one output format".into());
-    }
-    if args.man && (args.command.is_some() || args.cli || args.history.is_some() || args.doctor) {
-        return Err("Use --man without a command or another mode".into());
-    }
-    check_measurement(args)?;
-    if args.output.structured()
-        && (args.man || matches!(args.command, Some(Action::Completions { .. })))
-    {
-        return Err("Manual pages and completion scripts require text output".into());
-    }
-    if args.output.chosen() == Some(Format::Tui)
-        && (args.cli || args.history.is_some() || args.doctor || args.command.is_some())
-    {
-        return Err("Use --format tui without a command or another mode".into());
-    }
-    if args.command.is_some() && (args.cli || args.history.is_some() || args.doctor) {
-        return Err("Use a command or a mode flag, not both".into());
-    }
-    Ok(())
-}
-
 async fn dispatch(args: &Options) -> Result<ExitCode> {
-    check_modes(args)?;
+    validate::check_modes(args)?;
     if args.man {
         clap_mangen::Man::new(Options::command()).render(&mut io::stdout())?;
         return Ok(ExitCode::SUCCESS);
@@ -562,29 +313,64 @@ async fn run_single_measurement(
     args: &Options,
     settings: &Settings,
     format: Option<Format>,
+    traceparent: Option<&str>,
 ) -> Result<std::result::Result<(Run, String), u8>> {
     let run_id = new_run_id();
     let started = Instant::now();
-    let grant = Grant::for_route(
-        settings.size,
-        settings.private,
-        settings.fallback,
-        settings.timeout,
-        settings.route,
-    )?
-    .with_ip_family(settings.ip_family)
-    .with_direction(args.direction())
-    .with_transport(settings.transport.clone());
-    let grant = if settings.loaded_latency {
-        grant.with_loaded_latency()?
+    let streams = args.streams.unwrap_or(1);
+    let (ev_tx, ev_rx) = if args.stream {
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        (Some(tx), Some(rx))
     } else {
-        grant
+        (None, None)
     };
-    let (grant, ev_rx) = if args.stream {
-        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(256);
-        (grant.with_events(ev_tx, run_id.clone()), Some(ev_rx))
+    let grant = if let Some(peer_raw) = &args.peer {
+        let policy = ProbePolicy {
+            allow_local: args.allow_local,
+            allow_insecure_http: args.allow_insecure_http,
+        };
+        let target = ProbeTarget::parse(peer_raw, Some("Peer"), policy)?;
+        let mut pg = PeerMeasureGrant::new(
+            target,
+            settings.size,
+            settings.private,
+            policy,
+            settings.timeout,
+        )?
+        .with_ip_family(settings.ip_family)
+        .with_direction(args.direction())
+        .with_streams(streams)?
+        .with_transport(settings.transport.clone())
+        .with_loaded_latency(settings.loaded_latency);
+        if let Some(tp) = traceparent {
+            pg = pg.with_traceparent(tp.to_owned())?;
+        }
+        if let Some(tx) = ev_tx {
+            pg = pg.with_events(tx, run_id.clone());
+        }
+        MeasureGrant::Peer(Box::new(pg))
     } else {
-        (grant, None)
+        let mut g = Grant::for_route(
+            settings.size,
+            settings.private,
+            settings.fallback,
+            settings.timeout,
+            settings.route,
+        )?
+        .with_ip_family(settings.ip_family)
+        .with_direction(args.direction())
+        .with_streams(streams)?
+        .with_transport(settings.transport.clone());
+        if let Some(tp) = traceparent {
+            g = g.with_traceparent(tp.to_owned())?;
+        }
+        if settings.loaded_latency {
+            g = g.with_loaded_latency()?;
+        }
+        if let Some(tx) = ev_tx {
+            g = g.with_events(tx, run_id.clone());
+        }
+        MeasureGrant::Route(Box::new(g))
     };
     let mode = if args.stream {
         ProgressMode::NdjsonStream
@@ -614,6 +400,9 @@ async fn run_single_measurement(
     if settings.save == SaveMode::Automatic {
         run.id = History::open(&settings.path)?.save(&run)?;
     }
+    if let (Some(path), Some(tp)) = (args.trace_file.as_deref(), traceparent) {
+        trace_file::write_trace_file(path, tp, "run", Some(&run_id))?;
+    }
     Ok(Ok((run, run_id)))
 }
 
@@ -625,11 +414,16 @@ async fn run_cli_measurement(
     if args.offline {
         return denied(args, "Offline mode forbids network tests");
     }
+    if args.no_save && args.trace_file.is_some() {
+        return denied(args, "--no-save forbids writing --trace-file");
+    }
+    let traceparent = trace_file::resolve_traceparent(args)?;
     let Some(interval_secs) = args.watch else {
-        let (run, run_id) = match run_single_measurement(args, settings, format).await? {
-            Ok(pair) => pair,
-            Err(code) => return Ok(ExitCode::from(code)),
-        };
+        let (run, run_id) =
+            match run_single_measurement(args, settings, format, traceparent.as_deref()).await? {
+                Ok(pair) => pair,
+                Err(code) => return Ok(ExitCode::from(code)),
+            };
         let passed = report::result(
             &run,
             settings,
@@ -650,10 +444,11 @@ async fn run_cli_measurement(
     let mut runs = Vec::with_capacity(usize::from(iterations));
     let mut all_passed = true;
     for iter in 1..=iterations {
-        let (run, run_id) = match run_single_measurement(args, settings, format).await? {
-            Ok(pair) => pair,
-            Err(code) => return Ok(ExitCode::from(code)),
-        };
+        let (run, run_id) =
+            match run_single_measurement(args, settings, format, traceparent.as_deref()).await? {
+                Ok(pair) => pair,
+                Err(code) => return Ok(ExitCode::from(code)),
+            };
         let passed = if chosen_fmt == Format::Json {
             !args.sla.any() || args.sla.evaluate(Some(&run)).passed
         } else {
@@ -782,47 +577,88 @@ async fn launch_dashboard(_args: &Options, _settings: Settings) -> Result<ExitCo
     )
 }
 
-async fn local(args: &Options) -> Result<ExitCode> {
+fn run_dry_preview(args: &Options, settings: &Settings) -> Result<()> {
+    let watch = args.watch.map(|secs| (secs, args.iterations.unwrap_or(3)));
+    let peer_target = match &args.peer {
+        Some(raw) => {
+            let policy = ProbePolicy {
+                allow_local: args.allow_local,
+                allow_insecure_http: args.allow_insecure_http,
+            };
+            let parsed = ProbeTarget::parse(raw, Some("Peer"), policy)?;
+            if !parsed.is_origin_root() {
+                return Err("--peer URL must point to the origin root (no path suffix)".into());
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let tp = trace_file::resolve_traceparent(args)?;
+    report::preview(
+        settings,
+        args.direction(),
+        watch,
+        args.streams.unwrap_or(1),
+        peer_target.as_ref(),
+        tp.as_deref(),
+    )
+}
+
+async fn dispatch_without_prefs(
+    args: &Options,
+    format: Option<Format>,
+) -> Result<Option<ExitCode>> {
     if args.doctor || matches!(args.command, Some(Action::Doctor)) {
-        return doctor(args).await;
+        return Ok(Some(doctor(args).await?));
     }
+    let Some(cmd) = args.command.as_ref() else {
+        return Ok(None);
+    };
+    match cmd {
+        Action::SupportSummary => {
+            let settings = Settings::load_without_prefs(args)?;
+            support::print(&settings, format.unwrap_or_default())?;
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        Action::Probe(probe_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            let probe_args = probe::ProbeArgs {
+                targets: &probe_cmd.targets,
+                preset: probe_cmd.preset,
+                set: probe_cmd.set.as_deref(),
+                targets_json: args.targets_json.as_deref(),
+                harness: args.harness,
+                count: probe_cmd.count,
+                hops: probe_cmd.hops,
+                allow_local: args.allow_local,
+                allow_insecure_http: args.allow_insecure_http,
+            };
+            Ok(Some(probe::run(args, &settings, &probe_args).await?))
+        }
+        Action::Models(models_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(models_cmd::run(args, &settings, models_cmd).await?))
+        }
+        Action::Mcp(mcp_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(mcp::run(args, &settings, mcp_cmd).await?))
+        }
+        Action::Sse(sse_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(sse_cmd::run(args, &settings, sse_cmd).await?))
+        }
+        Action::Peer(peer_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(peer_cmd::run(args, &settings, peer_cmd).await?))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn local(args: &Options) -> Result<ExitCode> {
     let format = args.output.chosen();
-    if matches!(args.command, Some(Action::SupportSummary)) {
-        let settings = Settings::load_without_prefs(args)?;
-        support::print(&settings, format.unwrap_or_default())?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Some(Action::Probe {
-        targets,
-        preset,
-        set,
-        count,
-        hops,
-        allow_local,
-        allow_insecure_http,
-    }) = args.command.as_ref()
-    {
-        let settings = Settings::load_without_prefs(args)?;
-        let probe_args = probe::ProbeArgs {
-            targets,
-            preset: *preset,
-            set: set.as_deref(),
-            targets_json: args.targets_json.as_deref(),
-            harness: args.harness,
-            count: *count,
-            hops: *hops,
-            allow_local: *allow_local,
-            allow_insecure_http: *allow_insecure_http,
-        };
-        return probe::run(args, &settings, &probe_args).await;
-    }
-    if let Some(Action::Models(cmd)) = args.command.as_ref() {
-        let settings = Settings::load_without_prefs(args)?;
-        return models_cmd::run(args, &settings, cmd).await;
-    }
-    if let Some(Action::Mcp(cmd)) = args.command.as_ref() {
-        let settings = Settings::load_without_prefs(args)?;
-        return mcp::run(args, &settings, cmd).await;
+    if let Some(code) = dispatch_without_prefs(args, format).await? {
+        return Ok(code);
     }
     let settings = Settings::load(args)?;
     match args.command.as_ref() {
@@ -846,10 +682,7 @@ async fn local(args: &Options) -> Result<ExitCode> {
         _ if args.history.is_some() => {
             return run_history_cmd(args, &settings, format, args.history, None);
         }
-        _ if args.dry_run => {
-            let watch = args.watch.map(|secs| (secs, args.iterations.unwrap_or(3)));
-            report::preview(&settings, args.direction(), watch)?;
-        }
+        _ if args.dry_run => run_dry_preview(args, &settings)?,
         Some(Action::Run) => return run_cli_measurement(args, &settings, format).await,
         _ if args.cli || format.is_some_and(|f| f != Format::Tui) => {
             return run_cli_measurement(args, &settings, format).await;
@@ -883,8 +716,25 @@ pub(crate) async fn wait_interrupt() -> io::Result<u8> {
     tokio::signal::ctrl_c().await.map(|()| 130)
 }
 
+enum MeasureGrant {
+    Route(Box<Grant>),
+    Peer(Box<PeerMeasureGrant>),
+}
+
+impl MeasureGrant {
+    async fn run(
+        self,
+        progress: watch::Sender<wirepulse_core::Progress>,
+    ) -> std::result::Result<wirepulse_core::Measurement, String> {
+        match self {
+            Self::Route(g) => g.run(progress).await,
+            Self::Peer(g) => g.run(progress).await,
+        }
+    }
+}
+
 async fn run_one_shot(
-    grant: Grant,
+    grant: MeasureGrant,
     mode: ProgressMode,
     mut ev_rx: Option<tokio::sync::mpsc::Receiver<wirepulse_core::HttpStepEvent>>,
     run_id: &str,

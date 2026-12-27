@@ -1,4 +1,4 @@
-//! Single-stream Internet speed measurements. Only opt-in loaded latency
+//! Bounded Internet speed, edge probe, SSE cadence, and local peer measurements. Only opt-in loaded latency
 //! uses a concurrent connection. Dropping the future cancels the run;
 //! the caller owns the overall deadline.
 
@@ -7,10 +7,13 @@ mod events;
 mod hops;
 mod loaded;
 mod model_catalog;
+mod peer;
 mod probe;
 mod profile;
 mod qos;
 mod route;
+mod sse;
+mod trace;
 mod transfer;
 mod transport;
 
@@ -27,6 +30,10 @@ pub use hops::{
 };
 pub use loaded::MAX_LOADED_PROBES_PER_DIRECTION;
 pub use model_catalog::{MAX_MODEL_CATALOG_BYTES, MODEL_CATALOG_URL, fetch_model_catalog};
+pub use peer::{
+    DEFAULT_PEER_REQUESTS, DEFAULT_PEER_TTL_SECS, MAX_PEER_BODY_BYTES, MAX_PEER_REQUESTS,
+    MAX_PEER_TTL_SECS, MIN_PEER_TTL_SECS, PeerListener, PeerServerConfig, PeerServerSummary,
+};
 pub use probe::{
     DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS, ModelCost,
     ModelSpec, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
@@ -34,6 +41,12 @@ pub use probe::{
 };
 pub use qos::{QosBand, QosInput, TransportQos, TransportQosFactors, compute_transport_qos};
 pub use route::Route;
+pub use sse::{
+    DEFAULT_SSE_EVENTS, MAX_SSE_BYTES, MAX_SSE_DURATION, MAX_SSE_EVENTS, SseOptions, SseReport,
+    probe_sse,
+};
+pub use trace::{W3cTraceparent, trace_id_from_raw};
+pub use transfer::MAX_STREAMS;
 pub use transport::{
     MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, ProxyMode, TransportConfig, ValidatedTransport,
     redacted_proxy_url, trim_idle_caches, validate_proxy_url,
@@ -106,6 +119,10 @@ pub struct Diagnostics {
     pub finished_at_utc: Option<String>,
     #[serde(default)]
     pub proxied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// Completed HTTP samples, excluding warmup. Fewer than three samples in
@@ -164,6 +181,9 @@ impl Default for Progress {
 #[derive(Clone, Debug)]
 pub enum Error {
     InvalidSize,
+    InvalidStreams,
+    InvalidTraceparent(String),
+    SsrfBlocked(String),
     Http(u16),
     Timeout,
     Connect,
@@ -181,7 +201,9 @@ pub enum Error {
 impl Error {
     pub const fn class(&self) -> ErrorClass {
         match self {
-            Self::InvalidSize => ErrorClass::InvalidSize,
+            Self::InvalidSize | Self::InvalidStreams => ErrorClass::InvalidSize,
+            Self::InvalidTraceparent(_) => ErrorClass::Protocol,
+            Self::SsrfBlocked(_) => ErrorClass::SsrfBlocked,
             Self::Http(_) => ErrorClass::HttpStatus,
             Self::Timeout => ErrorClass::Timeout,
             Self::Connect => ErrorClass::Connect,
@@ -198,6 +220,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSize => f.write_str("Choose a download size of 25, 50 or 100 MB"),
+            Self::InvalidStreams => {
+                write!(f, "Choose between 1 and {MAX_STREAMS} parallel streams")
+            }
+            Self::InvalidTraceparent(msg) | Self::SsrfBlocked(msg) => f.write_str(msg),
             Self::Http(code) => write!(f, "Speed test server returned HTTP {code}"),
             Self::Timeout => f.write_str("Speed test request timed out"),
             Self::Connect => f.write_str("Cannot connect to the speed test server"),
@@ -294,14 +320,30 @@ impl TransferDirection {
     }
 }
 
-/// Optional per-run transport and correlation settings.
-#[derive(Clone, Debug, Default)]
+/// Optional per-run transport, parallelism, and correlation settings.
+#[derive(Clone, Debug)]
 pub struct RunOptions {
     pub ip_family: IpFamily,
     pub direction: TransferDirection,
+    pub streams: u8,
     pub transport: TransportConfig,
     pub events: Option<EventSink>,
     pub run_id: Option<String>,
+    pub traceparent: Option<String>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            ip_family: IpFamily::Auto,
+            direction: TransferDirection::Both,
+            streams: 1,
+            transport: TransportConfig::default(),
+            events: None,
+            run_id: None,
+            traceparent: None,
+        }
+    }
 }
 
 /// Planned download and upload sizes in decimal MB. The optional alternate
@@ -326,9 +368,23 @@ pub async fn probe_with_transport(transport: &TransportConfig) -> Result<(), Err
     probe_at_with_transport(Route::Cloudflare.download_origin(), &validated).await
 }
 
-/// Measure median latency (ms) to one approved route using one warmup plus
-/// three tiny probe requests (`0` bytes on Cloudflare, `1` byte on regional).
-pub async fn probe_route_latency(route: Route, options: &RunOptions) -> Result<f64, Error> {
+struct RouteProbeSetup {
+    url: String,
+    proxied: bool,
+    http: Client,
+    traceparent: Option<String>,
+}
+
+fn prepare_route_probe(route: Route, options: &RunOptions) -> Result<RouteProbeSetup, Error> {
+    let traceparent = match options.traceparent.as_deref() {
+        Some(raw) => Some(
+            W3cTraceparent::parse(raw)
+                .map_err(Error::InvalidTraceparent)?
+                .as_str()
+                .to_owned(),
+        ),
+        None => None,
+    };
     let validated = options.transport.validate()?;
     let origin = route.download_origin();
     let url = if route == Route::Cloudflare {
@@ -341,12 +397,29 @@ pub async fn probe_route_latency(route: Route, options: &RunOptions) -> Result<f
     let http =
         client_for_transport_proxy(options.ip_family, &validated, effective_proxy.as_deref())?
             .build()?;
+    Ok(RouteProbeSetup {
+        url,
+        proxied,
+        http,
+        traceparent,
+    })
+}
+
+/// Measure median latency (ms) to one approved route using one warmup plus
+/// three tiny probe requests (`0` bytes on Cloudflare, `1` byte on regional).
+pub async fn probe_route_latency(route: Route, options: &RunOptions) -> Result<f64, Error> {
+    let setup = prepare_route_probe(route, options)?;
     let send_once = || {
-        let req = if route == Route::Cloudflare {
-            cloudflare_request(http.get(&url))
+        let base_req = if route == Route::Cloudflare {
+            cloudflare_request(setup.http.get(&setup.url))
         } else {
-            http.get(&url).header(header::RANGE, "bytes=0-0")
+            setup
+                .http
+                .get(&setup.url)
+                .header(header::RANGE, "bytes=0-0")
         };
+        let req = attach_traceparent(base_req, setup.traceparent.as_deref());
+        let proxied = setup.proxied;
         async move {
             if route == Route::Cloudflare {
                 ping(req).await
@@ -529,6 +602,13 @@ fn cloudflare_request(request: RequestBuilder) -> RequestBuilder {
     request.header(header::REFERER, CLOUDFLARE_REFERER)
 }
 
+fn attach_traceparent(request: RequestBuilder, traceparent: Option<&str>) -> RequestBuilder {
+    match traceparent {
+        Some(tp) => request.header(header::HeaderName::from_static("traceparent"), tp),
+        None => request,
+    }
+}
+
 #[cfg(test)]
 fn client() -> reqwest::ClientBuilder {
     client_for(IpFamily::Auto)
@@ -678,6 +758,10 @@ struct Session<'a> {
     origins: Endpoints<'a>,
     private: bool,
     proxied: bool,
+    is_peer: bool,
+    streams: u8,
+    traceparent: Option<String>,
+    trace_id: Option<String>,
     progress: watch::Sender<Progress>,
     events: events::EventEmitter,
 }
@@ -734,6 +818,20 @@ async fn run_at_with_options(
 ) -> Result<Measurement, Error> {
     let mut route = origins.primary;
     let direction = options.direction;
+    let streams = if options.streams == 0 {
+        1
+    } else {
+        options.streams
+    };
+    if streams > MAX_STREAMS {
+        return Err(Error::InvalidStreams);
+    }
+    let validated_trace = match options.traceparent.as_deref() {
+        Some(raw) => Some(W3cTraceparent::parse(raw).map_err(Error::InvalidTraceparent)?),
+        None => None,
+    };
+    let traceparent = validated_trace.as_ref().map(|tp| tp.as_str().to_owned());
+    let trace_id = validated_trace.as_ref().map(|tp| tp.trace_id().to_owned());
     let (raw_down, raw_up) = route.payload(size_mb)?;
     let down = if direction.includes_download() {
         raw_down
@@ -754,17 +852,32 @@ async fn run_at_with_options(
     let effective_proxy = validated.proxy_for_url(primary_origin)?;
     let proxied = effective_proxy.is_some();
     let started_at_utc = now_utc_rfc3339_ms();
-    let emitter = events::EventEmitter::new(options.events, options.run_id, privacy, proxied);
-    let run = Session {
-        client: client_for_transport_proxy(
+    let emitter = events::EventEmitter::new(options.events, options.run_id, privacy, proxied)
+        .with_trace_id(trace_id.clone());
+    let client =
+        client_for_transport_proxy(options.ip_family, &validated, effective_proxy.as_deref())?
+            .build()?;
+    let mut transfers = if mode == Mode::Loaded && route == Route::Cloudflare {
+        transfer::Transfers::with_probes_for_transport(
+            origins.cloudflare,
             options.ip_family,
             &validated,
             effective_proxy.as_deref(),
-        )?
-        .build()?,
+            traceparent.clone(),
+            emitter.clone(),
+        )
+    } else {
+        transfer::Transfers::default()
+    };
+    let run = Session {
+        client,
         origins,
         private: privacy,
         proxied,
+        is_peer: false,
+        streams,
+        traceparent,
+        trace_id,
         progress,
         events: emitter.clone(),
     };
@@ -787,17 +900,6 @@ async fn run_at_with_options(
         )
         .await;
     }
-    let mut transfers = if mode == Mode::Loaded && route == Route::Cloudflare {
-        transfer::Transfers::with_probes_for_transport(
-            origins.cloudflare,
-            options.ip_family,
-            &validated,
-            effective_proxy.as_deref(),
-            emitter,
-        )
-    } else {
-        transfer::Transfers::default()
-    };
     let mut result = run
         .attempt(
             down,
@@ -857,7 +959,14 @@ impl Progress {
         let route = Route::ALL
             .into_iter()
             .find(|r| Some(r.download_host()) == host);
-        let status = if let Some(route) = route {
+        let status = if host == Some("peer") {
+            let step = match self.phase.as_str() {
+                "download" => "download",
+                "upload" => "upload",
+                _ => "latency",
+            };
+            format!("Peer {step} failed. Test deadline expired")
+        } else if let Some(route) = route {
             let (provider, step) = attempt_label(route, &self.phase);
             format!("{provider} {step} failed. Test deadline expired")
         } else {
@@ -918,28 +1027,45 @@ fn failure_status(error: &Error, route: Route, phase: &str, loaded_latency: bool
 }
 
 impl Session<'_> {
-    fn regional_file(&self, last: usize) -> RequestBuilder {
-        self.client
-            .get(format!("{}/100MB.bin", self.origins.hetzner))
-            .header(header::RANGE, format!("bytes=0-{last}"))
+    fn regional_file_range(&self, start: usize, last: usize) -> RequestBuilder {
+        attach_traceparent(
+            self.client
+                .get(format!("{}/100MB.bin", self.origins.hetzner))
+                .header(header::RANGE, format!("bytes={start}-{last}")),
+            self.traceparent.as_deref(),
+        )
+    }
+
+    fn peer_or_cloudflare(&self, req: RequestBuilder) -> RequestBuilder {
+        let req = if self.is_peer {
+            req
+        } else {
+            cloudflare_request(req)
+        };
+        attach_traceparent(req, self.traceparent.as_deref())
     }
 
     async fn send_ping(&self, route: Route) -> Result<reqwest::Response, Error> {
         let alternate = route != Route::Cloudflare;
         let start = Instant::now();
         let res = if alternate {
-            regional_ping(self.regional_file(0)).await
+            regional_ping(self.regional_file_range(0, 0)).await
         } else {
             let url = format!("{}/__down?bytes=0", self.origins.cloudflare);
-            ping(cloudflare_request(self.client.get(url))).await
+            ping(self.peer_or_cloudflare(self.client.get(url))).await
         }
         .map_err(|err| map_proxied_error(err, self.proxied));
         let bytes = u64::from(alternate);
+        let host_label = if self.is_peer {
+            "peer"
+        } else {
+            route.download_host()
+        };
         match &res {
             Ok(resp) => self.events.emit(events::StepRecord {
                 phase: "ping",
                 method: "GET",
-                host: route.download_host(),
+                host: host_label,
                 http_status: Some(resp.status().as_u16()),
                 bytes,
                 duration: start.elapsed(),
@@ -948,7 +1074,7 @@ impl Session<'_> {
             Err(err) => self.events.emit(events::StepRecord {
                 phase: "ping",
                 method: "GET",
-                host: route.download_host(),
+                host: host_label,
                 http_status: match err {
                     Error::Http(code) => Some(*code),
                     _ => None,
@@ -967,7 +1093,12 @@ impl Session<'_> {
         profile: &mut Profile,
     ) -> Result<(f64, f64), Error> {
         let alternate = route != Route::Cloudflare;
-        let status = if alternate {
+        let status = if self.is_peer {
+            if !self.private {
+                profile.server = "peer".into();
+            }
+            "Connecting to peer"
+        } else if alternate {
             profile.server = format!("{} / {}", route.download_host(), route.upload_host());
             profile.edge.clear();
             profile.protocol.clear();
@@ -987,7 +1118,9 @@ impl Session<'_> {
             ..Progress::default()
         });
         let warm = self.send_ping(route).await?;
-        profile::connection(profile, &warm, self.private);
+        if !self.is_peer {
+            profile::connection(profile, &warm, self.private);
+        }
         self.progress.send_modify(|p| {
             p.profile = profile.clone();
             p.status = "Measuring latency".into();
@@ -1014,28 +1147,58 @@ impl Session<'_> {
         transfers: &mut transfer::Transfers,
     ) -> Result<f64, Error> {
         let alternate = route != Route::Cloudflare;
-        let get = if alternate {
-            self.regional_file(down_bytes - 1)
+        let host_label = if self.is_peer {
+            "peer"
         } else {
-            cloudflare_request(self.client.get(format!(
-                "{}/__down?bytes={down_bytes}",
-                self.origins.cloudflare
-            )))
+            route.download_host()
         };
         self.progress.send_modify(|p| {
             p.phase = "download".into();
-            p.status = format!("Downloading {down} MB");
+            p.status = if self.streams > 1 {
+                format!("Downloading {down} MB ({} streams)", self.streams)
+            } else {
+                format!("Downloading {down} MB")
+            };
         });
         let start = Instant::now();
-        let res = transfers
-            .download(get, down_bytes, alternate, &self.progress)
-            .await
-            .map_err(|err| map_proxied_error(err, self.proxied));
+        let res = if self.streams <= 1 {
+            let get = if alternate {
+                self.regional_file_range(0, down_bytes - 1)
+            } else {
+                self.peer_or_cloudflare(self.client.get(format!(
+                    "{}/__down?bytes={down_bytes}",
+                    self.origins.cloudflare
+                )))
+            };
+            transfers
+                .download(get, down_bytes, alternate, &self.progress)
+                .await
+        } else {
+            let chunks = transfer::split_budget(down_bytes, self.streams);
+            let mut offset = 0usize;
+            let mut reqs = Vec::with_capacity(chunks.len());
+            for len in chunks {
+                let req = if alternate {
+                    self.regional_file_range(offset, offset + len - 1)
+                } else {
+                    self.peer_or_cloudflare(
+                        self.client
+                            .get(format!("{}/__down?bytes={len}", self.origins.cloudflare)),
+                    )
+                };
+                reqs.push((req, offset, len));
+                offset = offset.saturating_add(len);
+            }
+            transfers
+                .download_multi(reqs, down_bytes, alternate, &self.progress)
+                .await
+        }
+        .map_err(|err| map_proxied_error(err, self.proxied));
         match &res {
             Ok(_) => self.events.emit(events::StepRecord {
                 phase: "download",
                 method: "GET",
-                host: route.download_host(),
+                host: host_label,
                 http_status: Some(if alternate { 206 } else { 200 }),
                 bytes: u64::try_from(down_bytes).unwrap_or(u64::MAX),
                 duration: start.elapsed(),
@@ -1044,7 +1207,7 @@ impl Session<'_> {
             Err(err) => self.events.emit(events::StepRecord {
                 phase: "download",
                 method: "GET",
-                host: route.download_host(),
+                host: host_label,
                 http_status: match err {
                     Error::Http(code) => Some(*code),
                     _ => None,
@@ -1064,30 +1227,50 @@ impl Session<'_> {
         route: Route,
         transfers: &mut transfer::Transfers,
     ) -> Result<f64, Error> {
-        let post = if route != Route::Cloudflare {
-            self.client
-                .post(format!("{}{}", self.origins.upload, route.upload_path()))
+        let host_label = if self.is_peer {
+            "peer"
         } else {
-            cloudflare_request(self.client.post(format!(
-                "{}{}",
-                self.origins.cloudflare,
-                route.upload_path()
-            )))
+            route.upload_host()
+        };
+        let build_post = || {
+            if route != Route::Cloudflare {
+                attach_traceparent(
+                    self.client
+                        .post(format!("{}{}", self.origins.upload, route.upload_path())),
+                    self.traceparent.as_deref(),
+                )
+            } else {
+                self.peer_or_cloudflare(self.client.post(format!(
+                    "{}{}",
+                    self.origins.cloudflare,
+                    route.upload_path()
+                )))
+            }
         };
         self.progress.send_modify(|p| {
             p.phase = "upload".into();
-            p.status = format!("Uploading {up} MB");
+            p.status = if self.streams > 1 {
+                format!("Uploading {up} MB ({} streams)", self.streams)
+            } else {
+                format!("Uploading {up} MB")
+            };
         });
         let start = Instant::now();
-        let res = transfers
-            .upload(post, up_bytes, &self.progress)
-            .await
-            .map_err(|err| map_proxied_error(err, self.proxied));
+        let res = if self.streams <= 1 {
+            transfers
+                .upload(build_post(), up_bytes, &self.progress)
+                .await
+        } else {
+            let chunks = transfer::split_budget(up_bytes, self.streams);
+            let reqs: Vec<_> = chunks.into_iter().map(|len| (build_post(), len)).collect();
+            transfers.upload_multi(reqs, up_bytes, &self.progress).await
+        }
+        .map_err(|err| map_proxied_error(err, self.proxied));
         match &res {
             Ok(_) => self.events.emit(events::StepRecord {
                 phase: "upload",
                 method: "POST",
-                host: route.upload_host(),
+                host: host_label,
                 http_status: Some(200),
                 bytes: u64::try_from(up_bytes).unwrap_or(u64::MAX),
                 duration: start.elapsed(),
@@ -1096,7 +1279,7 @@ impl Session<'_> {
             Err(err) => self.events.emit(events::StepRecord {
                 phase: "upload",
                 method: "POST",
-                host: route.upload_host(),
+                host: host_label,
                 http_status: match err {
                     Error::Http(code) => Some(*code),
                     _ => None,
@@ -1142,6 +1325,8 @@ impl Session<'_> {
         diagnostics.started_at_utc = Some(started_at_utc.to_owned());
         diagnostics.finished_at_utc = Some(now_utc_rfc3339_ms());
         diagnostics.proxied = self.proxied;
+        diagnostics.streams = (self.streams > 1).then_some(self.streams);
+        diagnostics.trace_id = self.trace_id.clone();
         Ok(Measurement {
             ping_ms,
             jitter_ms,
@@ -1153,6 +1338,194 @@ impl Session<'_> {
             diagnostics: Some(diagnostics),
         })
     }
+}
+
+struct PeerBudget {
+    streams: u8,
+    down: u32,
+    up: u32,
+    privacy: bool,
+    loaded_latency: bool,
+    traceparent: Option<String>,
+    trace_id: Option<String>,
+    validated: ValidatedTransport,
+    effective_proxy: Option<String>,
+}
+
+fn prepare_peer_budget(
+    origin: &str,
+    size_mb: u32,
+    privacy: bool,
+    loaded_latency: bool,
+    options: &RunOptions,
+) -> Result<PeerBudget, Error> {
+    let streams = if options.streams == 0 {
+        1
+    } else {
+        options.streams
+    };
+    if streams > MAX_STREAMS {
+        return Err(Error::InvalidStreams);
+    }
+    let validated_trace = match options.traceparent.as_deref() {
+        Some(raw) => Some(W3cTraceparent::parse(raw).map_err(Error::InvalidTraceparent)?),
+        None => None,
+    };
+    let (raw_down, raw_up) = payload(size_mb)?;
+    let validated = options.transport.validate()?;
+    let effective_proxy = validated.proxy_for_url(origin)?;
+    Ok(PeerBudget {
+        streams,
+        down: if options.direction.includes_download() {
+            raw_down
+        } else {
+            0
+        },
+        up: if options.direction.includes_upload() {
+            raw_up
+        } else {
+            0
+        },
+        privacy,
+        loaded_latency,
+        traceparent: validated_trace.as_ref().map(|tp| tp.as_str().to_owned()),
+        trace_id: validated_trace.as_ref().map(|tp| tp.trace_id().to_owned()),
+        validated,
+        effective_proxy,
+    })
+}
+
+struct PreparedPeer<'a> {
+    down: u32,
+    up: u32,
+    started_at_utc: String,
+    session: Session<'a>,
+    transfers: transfer::Transfers,
+}
+
+fn build_peer_session<'a>(
+    origin: &'a str,
+    host: &str,
+    pinned_addr: Option<std::net::SocketAddr>,
+    cfg: PeerBudget,
+    options: RunOptions,
+    progress: watch::Sender<Progress>,
+) -> Result<PreparedPeer<'a>, Error> {
+    let proxied = cfg.effective_proxy.is_some();
+    let mut builder = client_for_transport_proxy(
+        options.ip_family,
+        &cfg.validated,
+        cfg.effective_proxy.as_deref(),
+    )?;
+    if let Some(pinned) = pinned_addr {
+        builder = builder.resolve(host, pinned);
+    }
+    let started_at_utc = now_utc_rfc3339_ms();
+    let emitter = events::EventEmitter::new(options.events, options.run_id, cfg.privacy, proxied)
+        .with_trace_id(cfg.trace_id.clone());
+    let transfers = if cfg.loaded_latency {
+        transfer::Transfers::with_probes_for_endpoint(
+            origin,
+            true,
+            pinned_addr.map(|addr| (host, addr)),
+            options.ip_family,
+            &cfg.validated,
+            cfg.effective_proxy.as_deref(),
+            cfg.traceparent.clone(),
+            emitter.clone(),
+        )
+    } else {
+        transfer::Transfers::default()
+    };
+    let session = Session {
+        client: builder.build()?,
+        origins: Endpoints {
+            primary: Route::Cloudflare,
+            cloudflare: origin,
+            hetzner: origin,
+            upload: origin,
+        },
+        private: cfg.privacy,
+        proxied,
+        is_peer: true,
+        streams: cfg.streams,
+        traceparent: cfg.traceparent,
+        trace_id: cfg.trace_id,
+        progress,
+        events: emitter,
+    };
+    Ok(PreparedPeer {
+        down: cfg.down,
+        up: cfg.up,
+        started_at_utc,
+        session,
+        transfers,
+    })
+}
+
+/// Measure latency, download, upload, and optional loaded latency against an
+/// explicit `peer serve` endpoint using single-resolve SSRF pinning.
+pub async fn measure_peer(
+    target: &ProbeTarget,
+    size_mb: u32,
+    privacy: bool,
+    loaded_latency: bool,
+    policy: ProbePolicy,
+    options: RunOptions,
+    progress: watch::Sender<Progress>,
+) -> Result<Measurement, Error> {
+    if !target.is_origin_root() {
+        return Err(Error::SsrfBlocked(
+            "--peer URL must point to the origin root (no path suffix)".into(),
+        ));
+    }
+    let origin = target.url.trim_end_matches('/');
+    let cfg = prepare_peer_budget(origin, size_mb, privacy, loaded_latency, &options)?;
+    let pinned_addr = if cfg.effective_proxy.is_some() {
+        None
+    } else {
+        let (pinned, _) = probe::resolve_pinned_target(target, options.ip_family, policy)
+            .await
+            .map_err(|(_, class, msg)| match class {
+                ProbeErrorClass::SsrfBlocked => Error::SsrfBlocked(msg),
+                ProbeErrorClass::Timeout => Error::Timeout,
+                _ => Error::Connect,
+            })?;
+        Some(pinned)
+    };
+    let mut state = build_peer_session(origin, &target.host, pinned_addr, cfg, options, progress)?;
+    let mut profile = Profile::default();
+    let result = state
+        .session
+        .attempt(
+            state.down,
+            state.up,
+            Route::Cloudflare,
+            &mut profile,
+            &mut state.transfers,
+            &state.started_at_utc,
+        )
+        .await;
+    if let Err(error) = &result {
+        state.session.progress.send_modify(|last| {
+            let step = match last.phase.as_str() {
+                "download" => "download",
+                "upload" => "upload",
+                _ => "latency",
+            };
+            let status = if let Error::Http(code) = error {
+                format!("HTTP {code}: Peer {step}. Check peer server")
+            } else {
+                format!("Peer {step} failed. {error}")
+            };
+            *last = Progress {
+                phase: "error".into(),
+                status,
+                ..Progress::default()
+            };
+        });
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1186,6 +1559,10 @@ mod unit_tests {
             },
             private: true,
             proxied: false,
+            is_peer: false,
+            streams: 1,
+            traceparent: None,
+            trace_id: None,
             progress,
             events: events::EventEmitter::new(None, None, true, false),
         };
@@ -1294,6 +1671,10 @@ mod unit_tests {
             },
             private: true,
             proxied: false,
+            is_peer: false,
+            streams: 1,
+            traceparent: None,
+            trace_id: None,
             progress: opt_tx,
             events: events::EventEmitter::new(None, None, true, false),
         };

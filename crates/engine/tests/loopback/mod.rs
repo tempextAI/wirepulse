@@ -727,6 +727,10 @@ async fn rejected_attempt_cannot_publish_a_result_or_trigger_its_own_retry() -> 
         origins: fixture.endpoints(),
         private: true,
         proxied: false,
+        is_peer: false,
+        streams: 1,
+        traceparent: None,
+        trace_id: None,
         progress,
         events: EventEmitter::new(None, None, true, false),
     };
@@ -918,6 +922,7 @@ async fn http_step_events_and_utc_diagnostics_emit_on_loopback_run() -> TestResu
         transport: TransportConfig::default(),
         events: Some(ev_tx),
         run_id: Some("aabbccdd00112233".into()),
+        ..RunOptions::default()
     };
     let measurement = exercise(
         server,
@@ -968,8 +973,7 @@ async fn http_step_events_and_utc_diagnostics_emit_on_loopback_run() -> TestResu
             ca_certs: Vec::new(),
             use_env_ca: false,
         },
-        events: None,
-        run_id: None,
+        ..RunOptions::default()
     };
     let proxy_err = run_at_with_options(
         25,
@@ -1087,5 +1091,111 @@ async fn directional_download_only_and_upload_only_skip_opposite_phase() -> Test
     assert_eq!(diag3.download_ms, 0.0);
     assert!(diag3.upload_ms > 0.0);
     assert!(fixture3.no_requests().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_stream_conserves_budget_and_propagates_opt_in_traceparent() -> TestResult {
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let expected_header = format!("\r\ntraceparent: {tp}\r\n");
+
+    let listener = crate::PeerListener::bind(crate::PeerServerConfig {
+        bind: std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+        allow_lan: false,
+        ttl: Duration::from_secs(30),
+        max_requests: 40,
+    })
+    .await
+    .map_err(|e| format!("peer bind: {e}"))?;
+    let addr = listener.local_addr();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let peer_srv = tokio::spawn(listener.serve(cancel_rx));
+
+    let policy = crate::ProbePolicy {
+        allow_local: true,
+        allow_insecure_http: true,
+    };
+    let target = crate::ProbeTarget::parse(&format!("http://{addr}/"), Some("Peer"), policy)?;
+    let (tx, rx) = watch::channel(Progress::default());
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(64);
+    let opts = RunOptions {
+        ip_family: IpFamily::V4,
+        direction: TransferDirection::Both,
+        streams: 4,
+        transport: TransportConfig::default(),
+        events: Some(ev_tx),
+        run_id: Some("feedface00112233".into()),
+        traceparent: Some(tp.into()),
+    };
+    let measurement = crate::measure_peer(&target, 25, false, false, policy, opts, tx).await?;
+    assert_eq!((measurement.down_mb, measurement.up_mb), (25.0, 10.0));
+    assert_eq!(measurement.profile.server, "peer");
+    assert!(measurement.download_mbps > 0.0 && measurement.upload_mbps > 0.0);
+    let diag = measurement
+        .diagnostics
+        .as_ref()
+        .ok_or("missing diagnostics")?;
+    assert_eq!(diag.streams, Some(4));
+    assert_eq!(diag.trace_id.as_deref(), Some(expected_trace_id));
+    assert!(!rx.borrow().down_samples.is_empty());
+    assert!(!rx.borrow().up_samples.is_empty());
+
+    let mut events = Vec::new();
+    for _ in 0..64 {
+        let Ok(ev) = ev_rx.try_recv() else { break };
+        events.push(ev);
+    }
+    assert_eq!(events.len(), 7);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.host == "peer" && e.trace_id.as_deref() == Some(expected_trace_id))
+    );
+
+    let _stopped: bool = cancel_tx.send(true).is_ok();
+    let summary = peer_srv.await?;
+    // 5 pings + 4 download streams (25 MB total) + 4 upload streams (10 MB total) = 13 requests.
+    assert_eq!(summary.requests_handled, 13);
+    assert_eq!(summary.bytes_sent, 25_000_000);
+    assert_eq!(summary.bytes_received, 10_000_000);
+
+    // Verify Cloudflare fixture receives opt-in traceparent and omits it when unset.
+    let fixture = Fixture::new().await?;
+    let (tx2, _) = watch::channel(Progress::default());
+    let server = async {
+        for _ in 0..5 {
+            let mut p = fixture.request(PING).await?;
+            assert!(p.head.contains(&expected_header));
+            p.reply(200, "").await?;
+        }
+        let mut get = fixture.request("GET /__down?bytes=25000000").await?;
+        assert!(get.head.contains(&expected_header));
+        get.data(25_000_000).await?;
+        Ok(())
+    };
+    let down_res = exercise(
+        server,
+        run_at_with_options(
+            25,
+            true,
+            Mode::Direct,
+            RunOptions {
+                direction: TransferDirection::DownloadOnly,
+                traceparent: Some(tp.into()),
+                ..RunOptions::default()
+            },
+            tx2,
+            fixture.endpoints(),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        down_res
+            .diagnostics
+            .as_ref()
+            .and_then(|d| d.trace_id.as_deref()),
+        Some(expected_trace_id)
+    );
     Ok(())
 }

@@ -4,8 +4,9 @@ use crate::{
     Result,
     harness::{self, HarnessKind},
     options::{Format, Options, ProbePresetArg, Settings},
-    report,
+    prometheus, report,
     sla::{Assertions, Check, Thresholds},
+    trace_file,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -450,7 +451,9 @@ fn print_dry_run(
             meta.push_str(if active { "  [active]" } else { "  [inactive]" });
         }
         if !t.models.is_empty() {
-            meta.push_str(&format!("  ({} models)", t.models.len()));
+            meta.push_str("  (");
+            meta.push_str(&t.models.len().to_string());
+            meta.push_str(" models)");
         }
         writeln!(out, "  {:<16} {}{meta}", t.label, t.url)?;
     }
@@ -527,6 +530,9 @@ fn print_report(probe_report: &ProbeReport, opts: &PrintOpts<'_>) -> Result<()> 
     }
 
     let mut out = io::stdout().lock();
+    if opts.format == Format::Prometheus {
+        return prometheus::write_probe(&mut out, probe_report, opts.privacy);
+    }
     if opts.format == Format::Csv {
         writeln!(
             out,
@@ -735,6 +741,9 @@ pub async fn run(args: &Options, settings: &Settings, probe: &ProbeArgs<'_>) -> 
     if args.offline {
         return crate::denied(args, "Offline mode forbids network probes");
     }
+    if args.no_save && args.trace_file.is_some() {
+        return crate::denied(args, "--no-save forbids writing --trace-file");
+    }
 
     if let Some(kind) = probe.harness {
         let discovered = harness::discover(kind, policy).await?;
@@ -769,10 +778,14 @@ pub async fn run(args: &Options, settings: &Settings, probe: &ProbeArgs<'_>) -> 
 
     let timeout = settings.timeout.min(Duration::from_secs(60));
     let run_id = new_run_id();
+    let traceparent = trace_file::resolve_traceparent(args)?;
     let mut grant = ProbeGrant::new(targets, probe.count, settings.ip_family, policy, timeout)?
         .with_transport(settings.transport.clone())
         .with_privacy(settings.private)
         .with_hops(probe.hops);
+    if let Some(tp) = traceparent.clone() {
+        grant = grant.with_traceparent(tp)?;
+    }
     let mut probe_report = if args.stream {
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(256);
         grant = grant.with_events(ev_tx, run_id.clone());
@@ -798,6 +811,9 @@ pub async fn run(args: &Options, settings: &Settings, probe: &ProbeArgs<'_>) -> 
     };
     if settings.private {
         probe_report.redact();
+    }
+    if let (Some(path), Some(tp)) = (args.trace_file.as_deref(), traceparent.as_deref()) {
+        trace_file::write_trace_file(path, tp, "probe", Some(&run_id))?;
     }
 
     let assertions = evaluate_probe_sla(&probe_report, &args.sla);

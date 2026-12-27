@@ -3,8 +3,10 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use wirepulse_core::{
-    DEFAULT_PROBE_SAMPLES, IpFamily, MAX_CA_CERT_FILES, ProbePreset, ProxyMode, THEMES,
-    TransferDirection, TransportConfig, validate_proxy_url,
+    DEFAULT_PEER_REQUESTS, DEFAULT_PEER_TTL_SECS, DEFAULT_PROBE_SAMPLES, DEFAULT_SSE_EVENTS,
+    IpFamily, MAX_CA_CERT_FILES, MAX_PEER_REQUESTS, MAX_PEER_TTL_SECS, MAX_SSE_EVENTS, MAX_STREAMS,
+    MIN_PEER_TTL_SECS, ProbePreset, ProxyMode, THEMES, TransferDirection, TransportConfig,
+    validate_proxy_url,
 };
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
@@ -18,6 +20,8 @@ pub enum Format {
     Json,
     Csv,
     Ndjson,
+    #[value(alias = "prom", alias = "openmetrics")]
+    Prometheus,
 }
 
 fn size(input: &str) -> std::result::Result<u32, String> {
@@ -76,6 +80,24 @@ pub struct Options {
     /// Skip the download transfer and measure latency plus upload only.
     #[arg(long, global = true, conflicts_with = "download_only")]
     pub upload_only: bool,
+    /// Number of parallel HTTP transfer streams (1–8, default 1; total payload budget stays fixed).
+    #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_STREAMS)))]
+    pub streams: Option<u8>,
+    /// Measure against an explicit `peer serve` origin URL instead of Cloudflare or regional routes.
+    #[arg(long, global = true, value_name = "URL")]
+    pub peer: Option<String>,
+    /// Opt-in W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) for distributed tracing / OTel correlation.
+    #[arg(long, global = true, value_name = "VALUE")]
+    pub traceparent: Option<String>,
+    /// Write the active W3C `traceparent` and `trace_id` to a `0600` JSON file (generates one if unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub trace_file: Option<PathBuf>,
+    /// Permit loopback and RFC 1918 / CGNAT targets on probe, models verify, mcp, sse, and run --peer.
+    #[arg(long, global = true)]
+    pub allow_local: bool,
+    /// Permit plaintext http:// targets on probe, models verify, mcp, sse, and run --peer.
+    #[arg(long, global = true)]
+    pub allow_insecure_http: bool,
     /// Repeat one-shot tests at a fixed interval in seconds (10–3600; bounded by --iterations).
     #[arg(long, global = true, value_name = "SECS", value_parser = clap::value_parser!(u64).range(10..=3600))]
     pub watch: Option<u64>,
@@ -187,6 +209,8 @@ pub struct Output {
     pub ndjson: bool,
     #[arg(long, global = true)]
     pub csv: bool,
+    #[arg(long, global = true)]
+    pub prometheus: bool,
     #[arg(long, global = true, value_enum)]
     pub format: Option<Format>,
 }
@@ -200,6 +224,8 @@ impl Output {
             Some(Format::Json)
         } else if self.ndjson {
             Some(Format::Ndjson)
+        } else if self.prometheus {
+            Some(Format::Prometheus)
         } else {
             self.format
         }
@@ -212,6 +238,7 @@ impl Output {
             + usize::from(self.json)
             + usize::from(self.ndjson)
             + usize::from(self.csv)
+            + usize::from(self.prometheus)
             + usize::from(self.format.is_some())
     }
 }
@@ -251,6 +278,24 @@ impl From<ProbePresetArg> for ProbePreset {
             ProbePresetArg::Dev => Self::Dev,
         }
     }
+}
+
+#[derive(Args)]
+pub struct ProbeCommand {
+    /// Target hostnames or HTTPS URLs.
+    pub targets: Vec<String>,
+    /// Built-in transparent target group (`ai` or `dev`). Preview offline with --dry-run.
+    #[arg(long, value_enum)]
+    pub preset: Option<ProbePresetArg>,
+    /// Named target list defined under `probe_sets` in config.json.
+    #[arg(long, value_name = "NAME")]
+    pub set: Option<String>,
+    /// Number of HTTP HEAD samples per target (1–30).
+    #[arg(long, default_value_t = DEFAULT_PROBE_SAMPLES, value_parser = clap::value_parser!(u8).range(1..=30))]
+    pub count: u8,
+    /// Run a bounded OS hop trace (traceroute/tracert) per target after connecting.
+    #[arg(long)]
+    pub hops: bool,
 }
 
 #[derive(Args, Default)]
@@ -309,12 +354,6 @@ pub struct ModelsVerifyArgs {
     /// Download fresh models.dev metadata on demand before verifying endpoints.
     #[arg(long)]
     pub refresh: bool,
-    /// Permit loopback and RFC 1918 / CGNAT targets (link-local metadata stays blocked).
-    #[arg(long)]
-    pub allow_local: bool,
-    /// Permit plaintext http:// targets (HTTPS is required by default).
-    #[arg(long)]
-    pub allow_insecure_http: bool,
     #[command(flatten)]
     pub filter: ModelFilterArgs,
 }
@@ -343,12 +382,40 @@ pub struct McpCommand {
     /// Permit `models_refresh` MCP tool to update the local models.dev cache on demand.
     #[arg(long)]
     pub allow_refresh: bool,
-    /// Permit loopback and RFC 1918 / CGNAT probe targets inside MCP probe tools.
-    #[arg(long)]
-    pub allow_local: bool,
-    /// Permit plaintext http:// probe targets inside MCP probe tools.
-    #[arg(long)]
-    pub allow_insecure_http: bool,
+}
+
+#[derive(Args)]
+pub struct SseCommand {
+    /// Target SSE endpoint URL (HTTPS required unless --allow-insecure-http).
+    pub url: String,
+    /// Maximum SSE event boundaries to observe (1–200, default 20).
+    #[arg(long, default_value_t = DEFAULT_SSE_EVENTS, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SSE_EVENTS)))]
+    pub max_events: u16,
+}
+
+#[derive(Subcommand)]
+pub enum PeerAction {
+    /// Start a foreground, TTL-bounded HTTP/1.1 LAN/Tailscale speed and SSE peer server.
+    Serve {
+        /// Local socket address to bind (`IP:PORT`, loopback-only unless --allow-lan).
+        #[arg(long, default_value = "127.0.0.1:0", value_name = "ADDR")]
+        bind: String,
+        /// Permit binding to non-loopback LAN or Tailscale addresses.
+        #[arg(long)]
+        allow_lan: bool,
+        /// Automatic shutdown time-to-live in seconds (10–600, default 120).
+        #[arg(long, default_value_t = DEFAULT_PEER_TTL_SECS, value_parser = clap::value_parser!(u64).range(MIN_PEER_TTL_SECS..=MAX_PEER_TTL_SECS))]
+        ttl_secs: u64,
+        /// Maximum handled HTTP requests before graceful drain and exit (1–200, default 50).
+        #[arg(long, default_value_t = DEFAULT_PEER_REQUESTS, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEER_REQUESTS)))]
+        max_requests: u32,
+    },
+}
+
+#[derive(Args)]
+pub struct PeerCommand {
+    #[command(subcommand)]
+    pub action: PeerAction,
 }
 
 #[derive(Subcommand)]
@@ -356,32 +423,15 @@ pub enum Action {
     /// Run a speed test. Also available as --cli.
     Run,
     /// Measure edge transport latency, routing hops, and QoS to AI/API providers or developer endpoints.
-    Probe {
-        /// Target hostnames or HTTPS URLs.
-        targets: Vec<String>,
-        /// Built-in transparent target group (`ai` or `dev`). Preview offline with --dry-run.
-        #[arg(long, value_enum)]
-        preset: Option<ProbePresetArg>,
-        /// Named target list defined under `probe_sets` in config.json.
-        #[arg(long, value_name = "NAME")]
-        set: Option<String>,
-        /// Number of HTTP HEAD samples per target (1–30).
-        #[arg(long, default_value_t = DEFAULT_PROBE_SAMPLES, value_parser = clap::value_parser!(u8).range(1..=30))]
-        count: u8,
-        /// Run a bounded OS hop trace (traceroute/tracert) per target after connecting.
-        #[arg(long)]
-        hops: bool,
-        /// Permit loopback and RFC 1918 / CGNAT targets (link-local metadata stays blocked).
-        #[arg(long)]
-        allow_local: bool,
-        /// Permit plaintext http:// targets (HTTPS is required by default).
-        #[arg(long)]
-        allow_insecure_http: bool,
-    },
+    Probe(ProbeCommand),
     /// Query cached model specifications, refresh models.dev on demand, or verify endpoints and models together.
     Models(Box<ModelsCommand>),
     /// Run a stdio JSON-RPC 2.0 MCP server exposing offline speed/model tools and opt-in endpoint verification.
     Mcp(Box<McpCommand>),
+    /// Measure credential-free SSE streaming cadence and detect reverse-proxy buffering.
+    Sse(Box<SseCommand>),
+    /// Run a foreground, TTL-bounded LAN or Tailscale speed-test peer (`peer serve`).
+    Peer(Box<PeerCommand>),
     /// List test routes using the local time zone, or rank routes with opt-in `--probe`.
     Routes {
         /// Opt in to tiny 0/1-byte latency probes across all 7 approved routes to rank fastest first.
