@@ -8,7 +8,11 @@ use crate::{
     sla::Assertions,
 };
 use std::io::Write;
-use wirepulse_core::{ProbeReport, Route, SseReport, compute_responsiveness};
+use wirepulse_core::{
+    ProbeReport, Route, SseReport,
+    ai_accounts::{QuotaSnapshot, redact_identifier},
+    compute_responsiveness,
+};
 
 fn metric_prefix() -> String {
     env!("CARGO_PKG_NAME").replace('-', "_")
@@ -494,6 +498,77 @@ pub fn write_sse(out: &mut impl Write, report: &SseReport, private: bool) -> Res
     Ok(())
 }
 
+fn is_redacted_account_id(id: &str) -> bool {
+    id.strip_prefix("acct-").is_some_and(|hex| {
+        (12..=16).contains(&hex.len())
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Emit Prometheus gauges for multi-account provider quotas and OAuth TTLs.
+pub fn write_quotas(out: &mut impl Write, quotas: &[QuotaSnapshot], private: bool) -> Result<()> {
+    let prefix = metric_prefix();
+    let mut rem_samples = Vec::with_capacity(quotas.len());
+    let mut reset_samples = Vec::with_capacity(quotas.len());
+    let mut active_samples = Vec::with_capacity(quotas.len());
+    let mut ttl_samples = Vec::with_capacity(quotas.len());
+
+    for q in quotas {
+        let acct = if private && !is_redacted_account_id(&q.account_id) {
+            redact_identifier(&format!("{}:{}", q.provider_id, q.account_id))
+        } else {
+            q.account_id.clone()
+        };
+        let base = vec![
+            ("provider", q.provider_id.clone()),
+            ("account", acct),
+            ("tier", q.plan_tier.label().to_owned()),
+        ];
+        active_samples.push((base.clone(), if q.active { 1.0 } else { 0.0 }));
+        if let Some(ttl) = q.oauth_ttl_secs {
+            ttl_samples.push((base.clone(), ttl as f64));
+        }
+        for w in &q.windows {
+            let mut w_labels = base.clone();
+            w_labels.push(("window", w.kind.as_str().to_owned()));
+            if let Some(pct) = w.remaining_pct {
+                rem_samples.push((w_labels.clone(), pct));
+            }
+            if let Some(secs) = w.reset_secs {
+                reset_samples.push((w_labels, secs as f64));
+            }
+        }
+    }
+
+    write_series_gauge(
+        out,
+        &format!("{prefix}_provider_account_active"),
+        "1 if the provider account slot is currently active, else 0.",
+        &active_samples,
+    )?;
+    write_series_gauge(
+        out,
+        &format!("{prefix}_provider_quota_remaining_pct"),
+        "Remaining quota percentage (0-100) for a provider account window.",
+        &rem_samples,
+    )?;
+    write_series_gauge(
+        out,
+        &format!("{prefix}_provider_quota_reset_seconds"),
+        "Seconds until a provider account quota window resets.",
+        &reset_samples,
+    )?;
+    write_series_gauge(
+        out,
+        &format!("{prefix}_provider_oauth_ttl_seconds"),
+        "Seconds remaining before OAuth credentials expire (<= 0 means expired).",
+        &ttl_samples,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +766,37 @@ mod tests {
         let sse_priv_text = String::from_utf8(sse_priv).map_err(|e| e.to_string())?;
         assert!(sse_priv_text.contains(&format!("{prefix}_sse_up{{host=\"redacted\"}} 1")));
         assert!(!sse_priv_text.contains("api.example.test"));
+
+        let quotas = vec![wirepulse_core::ai_accounts::QuotaSnapshot {
+            provider_id: "anthropic".into(),
+            account_id: "claude-200x".into(),
+            plan_tier: wirepulse_core::ai_accounts::PlanTier::Max200x,
+            active: true,
+            observed_at_utc: "2026-12-28T00:00:00.000Z".into(),
+            provenance: wirepulse_core::ai_accounts::QuotaProvenance::ConfiguredEstimate,
+            health: wirepulse_core::ai_accounts::QuotaHealth::Healthy,
+            oauth_ttl_secs: Some(3600),
+            windows: vec![wirepulse_core::ai_accounts::QuotaWindow {
+                kind: wirepulse_core::ai_accounts::WindowKind::Rolling5h,
+                used: Some(20.0),
+                limit: Some(100.0),
+                remaining_pct: Some(80.0),
+                resets_at_utc: None,
+                reset_secs: Some(1800),
+            }],
+            note: None,
+        }];
+        let mut q_buf = Vec::new();
+        write_quotas(&mut q_buf, &quotas, false)?;
+        let q_text = String::from_utf8(q_buf).map_err(|e| e.to_string())?;
+        assert!(q_text.contains(&format!("{prefix}_provider_quota_remaining_pct")));
+        assert!(q_text.contains("claude-200x"));
+
+        let mut q_priv = Vec::new();
+        write_quotas(&mut q_priv, &quotas, true)?;
+        let q_priv_text = String::from_utf8(q_priv).map_err(|e| e.to_string())?;
+        assert!(!q_priv_text.contains("claude-200x"));
+        assert!(q_priv_text.contains("acct-"));
         Ok(())
     }
 }

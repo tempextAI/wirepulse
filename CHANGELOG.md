@@ -5,6 +5,16 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-28
+
+### Added
+
+- **Multi-account AI provider discovery and non-secret `0600` account registry (`wirepulse accounts`, `wirepulse_core::ai_accounts`):** Track active and standby account slots across 10 provider families (`google`, `anthropic`, `openai`, `xai`, `github`, `muse`, `kimi`, `alibaba`, `ollama`, `mistral`) and plan tiers (`free`, `pro`, `team`, `100x`, `200x`, `500x`, `ultra`, `supergrok`, `grok1`, `coding_plan`, `local`). Combines Tier-1 delegated read-only CLI checks (`claude auth status --json`, `opencode auth list`, `gh auth status`, `ollama ps`) and symlink-checked `~/.gemini/google_accounts.json` with an atomic mode-`0600` non-secret registry (`~/.wirepulse/accounts.json`, `#[serde(deny_unknown_fields)]`, `--no-save` refusal exit `3`). Zero OAuth tokens, API keys, or OS Keychain items are ever read.
+- **Active provider quota tracking and Prometheus gauges (`wirepulse quota status [--json|--prometheus]`):** Surface quota windows, OAuth TTLs, provenance, and pure `anthropic-ratelimit-*` / `x-ratelimit-*` header parsing (`parse_rate_limit_headers`), with OpenMetrics gauges (`wirepulse_provider_account_active`, `wirepulse_provider_quota_remaining_pct`, `wirepulse_provider_quota_reset_seconds`, `wirepulse_provider_oauth_ttl_seconds`) and single-redaction `--privacy` parity.
+- **Composite route recommendation (`wirepulse route recommend`, `score_routes`):** Rank eligible `(provider, account, model)` slots by active quota headroom, OAuth TTL, plan tier, and latency policy with canonical provider alias matching and hard exclusions for exhausted or expired accounts.
+- **Expanded 12-tool stdio MCP server (`wirepulse mcp`):** Added three read-only offline-safe MCP tools (`accounts_list`, `quota_status`, `routing_recommend`), bringing the server to `12` tools (`8` offline read-only + `4` opt-in network tools) with operator `--privacy` enforced as an unbreakable floor.
+- **Bounded process-group containment (`wirepulse_core::proc_contain`):** Isolated child process-group lifecycle and bounded stdout capture with strict timeouts and byte caps.
+
 ## [1.5.0] - 2026-12-27
 
 ### Added

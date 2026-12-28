@@ -9,6 +9,8 @@ fn run(home: &std::path::Path, args: &[&str]) -> Result<Output, std::io::Error> 
     Command::new(env!("CARGO_BIN_EXE_wirepulse"))
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("WIREPULSE_CONFIG")
         .env_remove("WIREPULSE_THEME")
         .args(args)
@@ -1516,7 +1518,7 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wirepulse");
     assert_eq!(
         lines[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(9)
+        Some(12)
     );
     assert!(
         lines[2]["result"]["tools"]
@@ -2359,5 +2361,180 @@ fn loopback_peer_serve_multi_stream_trace_prometheus_and_sse_end_to_end()
         let status = child.wait()?;
         assert!(status.success());
     }
+    Ok(())
+}
+
+#[test]
+fn accounts_quota_routing_cli_prometheus_and_mcp_contracts() -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let home = tempfile::tempdir()?;
+    let gemini_dir = home.path().join(".gemini");
+    std::fs::create_dir_all(&gemini_dir)?;
+    let dom = "example.invalid";
+    std::fs::write(
+        gemini_dir.join("google_accounts.json"),
+        serde_json::json!({
+            "active": format!("ultra-a@{dom}"),
+            "old": [format!("ultra-b@{dom}"), format!("ultra-c@{dom}")]
+        })
+        .to_string(),
+    )?;
+
+    // --no-save blocks adding an account to the 0600 registry (exit 3).
+    let denied = run(
+        home.path(),
+        &[
+            "--offline",
+            "--no-save",
+            "--json",
+            "accounts",
+            "add",
+            "--provider",
+            "anthropic",
+            "--account",
+            "claude-200x",
+            "--tier",
+            "200x",
+        ],
+    )?;
+    assert_eq!(denied.status.code(), Some(3));
+
+    // Register Anthropic 200x (active, 80% remaining) and OpenAI 500x (10% remaining).
+    let add_a = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "accounts",
+            "add",
+            "--provider",
+            "anthropic",
+            "--account",
+            "claude-200x",
+            "--tier",
+            "200x",
+            "--active",
+            "--remaining-pct",
+            "80",
+        ],
+    )?;
+    assert!(add_a.status.success());
+    let add_o = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "accounts",
+            "add",
+            "--provider",
+            "openai",
+            "--account",
+            "openai-500x",
+            "--tier",
+            "500x",
+            "--active",
+            "--remaining-pct",
+            "10",
+        ],
+    )?;
+    assert!(add_o.status.success());
+
+    // Offline accounts list merges 3 Google Ultra slots + 2 registered slots = 5.
+    let list_out = run(home.path(), &["--offline", "--json", "accounts", "list"])?;
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout)?;
+    assert_eq!(list_json["count"], 5);
+
+    // Privacy redacts account identifiers in Prometheus quota output.
+    let prom_out = run(
+        home.path(),
+        &["--offline", "--privacy", "--prometheus", "quota", "status"],
+    )?;
+    assert!(prom_out.status.success());
+    let prom_txt = String::from_utf8(prom_out.stdout)?;
+    assert!(prom_txt.contains("wirepulse_provider_account_active"));
+    assert!(prom_txt.contains("wirepulse_provider_quota_remaining_pct"));
+    assert!(!prom_txt.contains("ultra-a"));
+    assert!(!prom_txt.contains("claude-200x"));
+
+    // route recommend excludes OpenAI 500x when --min-quota-pct 20 and ranks Anthropic 200x eligible.
+    let rec_out = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "route",
+            "recommend",
+            "--min-quota-pct",
+            "20",
+        ],
+    )?;
+    assert!(rec_out.status.success());
+    let rec_json: Value = serde_json::from_slice(&rec_out.stdout)?;
+    let recs = rec_json["recommendations"]
+        .as_array()
+        .ok_or("missing recommendations array")?;
+    assert_eq!(recs.len(), 5);
+    assert_eq!(recs[0]["provider_id"], "anthropic");
+    assert_eq!(recs[0]["eligible"], true);
+    let openai_rec = recs
+        .iter()
+        .find(|r| r["provider_id"] == "openai")
+        .ok_or("missing openai recommendation")?;
+    assert_eq!(openai_rec["eligible"], false);
+
+    // Remove registered account cleanly.
+    let rm_out = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "accounts",
+            "remove",
+            "--provider",
+            "openai",
+            "--account",
+            "openai-500x",
+        ],
+    )?;
+    assert!(rm_out.status.success());
+    let rm_json: Value = serde_json::from_slice(&rm_out.stdout)?;
+    assert_eq!(rm_json["removed"], true);
+
+    // MCP accounts_list / quota_status / routing_recommend honor operator --privacy floor.
+    let mut mcp_child = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--offline", "--privacy", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = mcp_child.stdin.take() {
+        for req in [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"accounts_list","arguments":{"privacy":false}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"quota_status","arguments":{"provider":"anthropic","privacy":false}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"routing_recommend","arguments":{"min_quota_pct":20,"privacy":false}}}),
+        ] {
+            writeln!(stdin, "{req}")?;
+        }
+    }
+    let mcp_out = mcp_child.wait_with_output()?;
+    assert!(mcp_out.status.success());
+    let mcp_text = String::from_utf8(mcp_out.stdout)?;
+    assert!(!mcp_text.contains("ultra-a"));
+    assert!(!mcp_text.contains("claude-200x"));
+    let mcp_lines: Vec<Value> = mcp_text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(mcp_lines.len(), 3);
+    assert_eq!(mcp_lines[0]["result"]["isError"], false);
+    assert_eq!(mcp_lines[0]["result"]["structuredContent"]["count"], 4);
+    assert_eq!(mcp_lines[1]["result"]["isError"], false);
+    assert_eq!(mcp_lines[1]["result"]["structuredContent"]["count"], 1);
+    assert_eq!(mcp_lines[2]["result"]["isError"], false);
     Ok(())
 }

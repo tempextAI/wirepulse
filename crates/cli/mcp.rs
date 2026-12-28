@@ -1,11 +1,11 @@
 //! Zero-dependency stdio JSON-RPC 2.0 Model Context Protocol (MCP) server.
 //!
 //! Defaults strictly to offline, read-only agent tools (`speed_routes`,
-//! `speed_history`, `speed_stats`, `speed_doctor`, `models_list`). Active
-//! network tools (`endpoint_probe`, `sse_probe`, `models_verify`,
-//! `models_refresh`) fail closed unless the operator explicitly starts
-//! `wirepulse mcp` with `--allow-probes` and/or `--allow-refresh` (and without
-//! `--offline`).
+//! `speed_history`, `speed_stats`, `speed_doctor`, `models_list`,
+//! `accounts_list`, `quota_status`, `routing_recommend`). Active network tools
+//! (`endpoint_probe`, `sse_probe`, `models_verify`, `models_refresh`) fail
+//! closed unless the operator explicitly starts `wirepulse mcp` with
+//! `--allow-probes` and/or `--allow-refresh` (and without `--offline`).
 
 use crate::{
     Result, history,
@@ -24,7 +24,11 @@ use std::{
 };
 use wirepulse_core::{
     DEFAULT_SSE_EVENTS, MAX_SSE_DURATION, MAX_SSE_EVENTS, ModelFilter, ProbeGrant, ProbePolicy,
-    ProbeTarget, SseGrant, VERSION, inspect_agent_env, inspect_dual_stack, proxy_env_present,
+    ProbeTarget, SseGrant, VERSION,
+    ai_accounts::{
+        DiscoveryOptions, RouteCandidate, RoutingPolicy, discover_accounts_and_quotas, score_routes,
+    },
+    inspect_agent_env, inspect_dual_stack, proxy_env_present,
 };
 
 const MAX_MCP_LINE_BYTES: usize = 64 * 1024;
@@ -140,6 +144,48 @@ fn tool_definitions() -> Value {
                         "structured": { "type": "boolean" },
                         "open_weights": { "type": "boolean" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    }
+                }
+            },
+            {
+                "name": "accounts_list",
+                "description": "List discovered and registered multi-account AI provider slots (non-secret metadata only; honors operator --privacy floor).",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "privacy": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "quota_status",
+                "description": "Inspect active provider quota windows, OAuth TTLs, and provenance across all discovered and registered accounts.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "privacy": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "routing_recommend",
+                "description": "Rank eligible provider and account slots by active quota, OAuth TTL, and latency policy.",
+                "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "min_quota_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+                        "min_oauth_ttl_secs": { "type": "integer", "minimum": 0 },
+                        "privacy": { "type": "boolean" }
                     }
                 }
             },
@@ -736,6 +782,125 @@ async fn tool_models_verify(
     }))
 }
 
+async fn tool_accounts_list(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    let privacy = settings.private || parse_opt_bool(args, "privacy")?.unwrap_or(true);
+    let provider_filter = parse_opt_str(args, "provider")?;
+    let report = discover_accounts_and_quotas(&DiscoveryOptions {
+        offline: policy.offline,
+        privacy,
+        provider_filter,
+        ..DiscoveryOptions::default()
+    })
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "observed_at_utc": report.observed_at_utc,
+        "offline": report.offline,
+        "privacy": report.privacy,
+        "sources_checked": report.sources_checked,
+        "count": report.accounts.len(),
+        "accounts": report.accounts,
+    }))
+}
+
+async fn tool_quota_status(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    let privacy = settings.private || parse_opt_bool(args, "privacy")?.unwrap_or(true);
+    let provider_filter = parse_opt_str(args, "provider")?;
+    let report = discover_accounts_and_quotas(&DiscoveryOptions {
+        offline: policy.offline,
+        privacy,
+        provider_filter,
+        ..DiscoveryOptions::default()
+    })
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "observed_at_utc": report.observed_at_utc,
+        "offline": report.offline,
+        "privacy": report.privacy,
+        "sources_checked": report.sources_checked,
+        "count": report.quotas.len(),
+        "quotas": report.quotas,
+    }))
+}
+
+async fn tool_routing_recommend(
+    args: &Value,
+    settings: &Settings,
+    policy: McpPolicy,
+) -> std::result::Result<Value, String> {
+    let privacy = settings.private || parse_opt_bool(args, "privacy")?.unwrap_or(true);
+    let provider_filter = parse_opt_str(args, "provider")?;
+    let model_filter = parse_opt_str(args, "model")?;
+    let min_quota_pct = match args.get("min_quota_pct") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+                .ok_or_else(|| "`min_quota_pct` must be a number between 0 and 100".to_owned())?,
+        ),
+    };
+    let min_oauth_ttl_secs = match args.get("min_oauth_ttl_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| "`min_oauth_ttl_secs` must be a non-negative integer".to_owned())?,
+        ),
+    };
+    let report = discover_accounts_and_quotas(&DiscoveryOptions {
+        offline: policy.offline,
+        privacy,
+        provider_filter: provider_filter.clone(),
+        ..DiscoveryOptions::default()
+    })
+    .await?;
+    let candidates: Vec<RouteCandidate> = report
+        .quotas
+        .iter()
+        .map(|q| RouteCandidate {
+            provider_id: q.provider_id.clone(),
+            account_id: q.account_id.clone(),
+            model_id: model_filter.clone(),
+            plan_tier: q.plan_tier.clone(),
+            active: q.active,
+            health: q.health,
+            remaining_pct: q.min_remaining_pct(),
+            oauth_ttl_secs: q.oauth_ttl_secs,
+            warm_median_ms: None,
+            transport_qos: None,
+            sse_buffering_ratio: None,
+            input_cost_per_million: None,
+        })
+        .collect();
+    let recs = score_routes(
+        &candidates,
+        &RoutingPolicy {
+            provider_filter,
+            model_filter,
+            min_quota_pct,
+            min_oauth_ttl_secs,
+            max_ttfb_ms: None,
+            max_buffering_ratio: None,
+        },
+    );
+    Ok(json!({
+        "ok": true,
+        "offline": report.offline,
+        "privacy": report.privacy,
+        "count": recs.len(),
+        "recommendations": recs,
+    }))
+}
+
 async fn dispatch_tool(
     name: &str,
     arguments: &Value,
@@ -751,6 +916,9 @@ async fn dispatch_tool(
             let filter = parse_filter(arguments);
             models_cmd::build_local_list_payload(&filter, None).map_err(|e| e.to_string())
         }
+        "accounts_list" => tool_accounts_list(arguments, settings, policy).await,
+        "quota_status" => tool_quota_status(arguments, settings, policy).await,
+        "routing_recommend" => tool_routing_recommend(arguments, settings, policy).await,
         "models_refresh" => tool_models_refresh(arguments, settings, policy).await,
         "endpoint_probe" => tool_endpoint_probe(arguments, settings, policy).await,
         "sse_probe" => tool_sse_probe(arguments, settings, policy).await,
@@ -957,12 +1125,20 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .ok_or("tools array missing")?;
-        assert_eq!(tools.len(), 9);
-        assert!(
-            tools
-                .iter()
-                .any(|t| t.get("name").and_then(Value::as_str) == Some("sse_probe"))
-        );
+        assert_eq!(tools.len(), 12);
+        for expected in [
+            "sse_probe",
+            "accounts_list",
+            "quota_status",
+            "routing_recommend",
+        ] {
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t.get("name").and_then(Value::as_str) == Some(expected)),
+                "missing expected MCP tool `{expected}`"
+            );
+        }
 
         let args = Options::try_parse_from(["wirepulse", "--offline", "--privacy"])?;
         let settings = Settings::load_without_prefs(&args)?;

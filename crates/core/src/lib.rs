@@ -1,5 +1,8 @@
-//! Single-use measurement grants, supported routes, and shared types for WirePulse.
+//! Single-use measurement grants, supported routes, multi-account quota discovery, and shared types for WirePulse.
 #![forbid(unsafe_code)]
+
+pub mod ai_accounts;
+pub mod proc_contain;
 
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -21,7 +24,8 @@ pub use wirepulse_engine::{
     compute_transport_qos, fetch_model_catalog, inspect_agent_env, inspect_dual_stack,
     measure_peer, new_run_id, now_utc_rfc3339_ms, parse_traceroute_output, payload, probe,
     probe_sse, probe_with_transport, proxy_env_present, redact_hop_trace, redacted_proxy_url,
-    trace_hops, trace_id_from_raw, trim_idle_caches, validate_ip, validate_proxy_url,
+    sanitize_display_text, trace_hops, trace_id_from_raw, trim_idle_caches, validate_ip,
+    validate_proxy_url,
 };
 
 pub const NAME: &str = "WirePulse";

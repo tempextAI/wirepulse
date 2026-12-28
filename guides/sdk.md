@@ -15,7 +15,7 @@ All crates in the workspace are licensed under `Apache-2.0` (`MSRV 1.89`, Rust `
 
 ```toml
 [dependencies]
-wirepulse-core = "1.0"
+wirepulse-core = "1.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 ```
 
@@ -130,3 +130,11 @@ cargo doc --no-deps -p wirepulse-core -p wirepulse-engine --no-default-features
 ```
 
 See [Model Verification and Agents](models-and-agents.md), [Stdio MCP Server](mcp.md), [Edge Probes](probes.md), and [CLI Reference](cli.md).
+
+
+## Multi-account discovery and containment (`wirepulse_core::ai_accounts`)
+
+- `wirepulse_core::ai_accounts::discover_accounts_and_quotas(&DiscoveryOptions)` — combine `~/.wirepulse/accounts.json`, symlink-checked `~/.gemini/google_accounts.json`, and optional read-only Tier-1 CLI checks into a `DiscoveryReport`.
+- `wirepulse_core::ai_accounts::score_routes(&candidates, &RoutingPolicy)` — rank eligible `(provider, account, model)` slots with canonical provider alias matching and hard exclusions for exhausted/expired accounts.
+- `wirepulse_core::ai_accounts::parse_rate_limit_headers(...)` — pure parser for `anthropic-ratelimit-*` and `x-ratelimit-*` response headers.
+- `wirepulse_core::proc_contain::{Contained, find_on_path, run_bounded_readonly}` — process-group containment with strict timeouts and stdout byte caps.

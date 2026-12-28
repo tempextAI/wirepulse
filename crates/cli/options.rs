@@ -418,6 +418,93 @@ pub struct PeerCommand {
     pub action: PeerAction,
 }
 
+#[derive(Args)]
+pub struct AccountsCommand {
+    #[command(subcommand)]
+    pub action: Option<AccountsAction>,
+}
+
+#[derive(Args)]
+pub struct AccountsAddArgs {
+    #[arg(long, value_name = "PROVIDER")]
+    pub provider: String,
+    #[arg(long, value_name = "ACCOUNT_ID")]
+    pub account: String,
+    /// Plan tier (free, pro, team, 100x, 200x, 500x, ultra, supergrok, grok1, coding_plan, local).
+    #[arg(long, default_value = "unknown", value_name = "TIER")]
+    pub tier: String,
+    #[arg(long, value_name = "LABEL")]
+    pub label: Option<String>,
+    /// Auth mode (oauth, acp_session, api_key_ref, local_daemon, none).
+    #[arg(long, default_value = "oauth", value_name = "MODE")]
+    pub auth_mode: String,
+    /// Mark this account as the active slot for the provider.
+    #[arg(long)]
+    pub active: bool,
+    /// Optional operator-configured remaining quota percentage (0–100).
+    #[arg(long, value_name = "PCT")]
+    pub remaining_pct: Option<f64>,
+    #[arg(long, value_name = "NOTE")]
+    pub note: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum AccountsAction {
+    /// List discovered and registered multi-account provider slots (offline-safe).
+    List {
+        /// Optional provider family filter (google, anthropic, openai, xai, github, muse, kimi, alibaba, ollama, mistral).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+    },
+    /// Register or update one non-secret account slot in the local 0600 registry.
+    Add(Box<AccountsAddArgs>),
+    /// Remove an account slot from the local 0600 registry.
+    Remove {
+        #[arg(long, value_name = "PROVIDER")]
+        provider: String,
+        #[arg(long, value_name = "ACCOUNT_ID")]
+        account: String,
+    },
+}
+
+#[derive(Args)]
+pub struct QuotaCommand {
+    #[command(subcommand)]
+    pub action: Option<QuotaAction>,
+}
+
+#[derive(Subcommand)]
+pub enum QuotaAction {
+    /// Show active provider quota windows, OAuth TTLs, and provenance (supports --json and --prometheus).
+    Status {
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct RouteCommand {
+    #[command(subcommand)]
+    pub action: RouteAction,
+}
+
+#[derive(Subcommand)]
+pub enum RouteAction {
+    /// Score and rank eligible provider/account slots by active quota, OAuth TTL, and latency policy.
+    Recommend {
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        #[arg(long, value_name = "PCT")]
+        min_quota_pct: Option<f64>,
+        #[arg(long, value_name = "SECS")]
+        min_oauth_ttl_secs: Option<i64>,
+        #[arg(long, value_name = "MS")]
+        max_ttfb_ms: Option<f64>,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum Action {
     /// Run a speed test. Also available as --cli.
@@ -426,7 +513,13 @@ pub enum Action {
     Probe(ProbeCommand),
     /// Query cached model specifications, refresh models.dev on demand, or verify endpoints and models together.
     Models(Box<ModelsCommand>),
-    /// Run a stdio JSON-RPC 2.0 MCP server exposing offline speed/model tools and opt-in endpoint verification.
+    /// List or manage multi-account AI provider slots across all 10 provider families.
+    Accounts(Box<AccountsCommand>),
+    /// Inspect active provider quotas, OAuth TTLs, and local usage telemetry.
+    Quota(Box<QuotaCommand>),
+    /// Recommend the best eligible provider and account slot for a run.
+    Route(Box<RouteCommand>),
+    /// Run a stdio JSON-RPC 2.0 MCP server exposing offline speed/model/quota tools and opt-in endpoint verification.
     Mcp(Box<McpCommand>),
     /// Measure credential-free SSE streaming cadence and detect reverse-proxy buffering.
     Sse(Box<SseCommand>),
