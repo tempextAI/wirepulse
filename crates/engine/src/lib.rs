@@ -37,7 +37,8 @@ pub use peer::{
 pub use probe::{
     DEFAULT_PROBE_SAMPLES, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_TARGET_MODELS, ModelCost,
     ModelSpec, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
-    ProbeTarget, StatusClass, run_probes, run_probes_with_options, validate_ip,
+    ProbeTarget, StatusClass, run_probes, run_probes_with_options, sanitize_display_text,
+    validate_ip,
 };
 pub use qos::{QosBand, QosInput, TransportQos, TransportQosFactors, compute_transport_qos};
 pub use route::Route;

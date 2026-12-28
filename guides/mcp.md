@@ -31,6 +31,9 @@ Protocol versions supported: `2025-11-25` (default), `2025-06-18`, `2025-03-26`,
 | `speed_stats` | No | None | `limit` (`1..=5000`, default `5000`), `route`, `since`, `until`, `privacy` (default `true`; cannot override operator `--privacy`) |
 | `speed_doctor` | No | None | `agent_env`, `dual_stack`, `privacy` |
 | `models_list` | No | None | `provider`, `query`, `min_context`, `max_input_cost`, `reasoning`, `tools`, `structured`, `open_weights`, `limit` |
+| `accounts_list` | No | None | `provider`, `privacy` (default `true`; cannot override operator `--privacy`) |
+| `quota_status` | No | None | `provider`, `privacy` (default `true`; cannot override operator `--privacy`) |
+| `routing_recommend` | No | None | `provider`, `model`, `min_quota_pct`, `min_oauth_ttl_secs`, `privacy` (default `true`; cannot override operator `--privacy`) |
 | `models_refresh` | Yes | `--allow-refresh` | `dry_run` (`true` works offline without opt-in) |
 | `endpoint_probe` | Yes | `--allow-probes` | `preset` (`ai` or `dev`), `targets`, `count` (`1..=30`), `hops`, `privacy`, `dry_run` |
 | `sse_probe` | Yes | `--allow-probes` | `url`, `max_events` (`1..=200`), `timeout_ms`, `privacy`, `dry_run` |

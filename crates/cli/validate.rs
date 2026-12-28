@@ -18,6 +18,7 @@ struct ModeFlags {
     is_models_verify: bool,
     is_mcp: bool,
     is_sse: bool,
+    is_quota: bool,
     is_routes_probe: bool,
     is_one_shot: bool,
 }
@@ -50,6 +51,7 @@ impl ModeFlags {
         );
         let is_mcp = matches!(args.command, Some(Action::Mcp(_)));
         let is_sse = matches!(args.command, Some(Action::Sse(_)));
+        let is_quota = matches!(args.command, Some(Action::Quota(_)));
         let is_routes_probe = matches!(args.command, Some(Action::Routes { probe: true }));
         let is_one_shot = !args.man
             && (args.cli
@@ -69,6 +71,7 @@ impl ModeFlags {
             is_models_verify,
             is_mcp,
             is_sse,
+            is_quota,
             is_routes_probe,
             is_one_shot,
         }
@@ -229,9 +232,10 @@ fn check_stream_peer_and_trace(args: &Options, m: ModeFlags) -> Result<()> {
         );
     }
     if m.format == Some(Format::Prometheus) {
-        if !m.is_one_shot && !m.is_stats && !m.is_probe && !m.is_sse {
+        if !m.is_one_shot && !m.is_stats && !m.is_probe && !m.is_sse && !m.is_quota {
             return Err(
-                "--prometheus applies only to one-shot runs, history stats, probe and sse".into(),
+                "--prometheus applies only to one-shot runs, history stats, probe, sse and quota"
+                    .into(),
             );
         }
         if args.watch.is_some() {

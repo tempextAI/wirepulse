@@ -30,7 +30,7 @@ Run `wirepulse --help` for the complete flag summary. Running `wirepulse` with n
 | `--proxy URL`, `--use-env-proxy` | Opt into an explicit `http://`/`https://` proxy or ambient `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` variables (strict `.no_proxy()` remains the default). Proxied runs are marked `proxied: true` and excluded from direct history baselines. |
 | `--ca-cert PATH`, `--use-env-ca` | Add up to 8 PEM root CA bundles (`4 MiB` each) or honor `SSL_CERT_FILE`/`CURL_CA_BUNDLE` additively. Certificate verification is never disabled. |
 | `--min-down`, `--min-up`, `--max-ping`, `--max-jitter`, `--max-loaded-delta` | Assert CI/SLA thresholds on one-shot runs or the latest matching history row. Exits `1` on breach. |
-| `--simple`, `--json`, `--ndjson`, `--csv`, `--prometheus` | Select one-shot output format (`--prometheus` / `--format prometheus` emits zero-dependency OpenMetrics text on `run`, `history stats`, `probe`, and `sse`, honoring `--privacy`), or export saved history when paired with `history` / `--history`. |
+| `--simple`, `--json`, `--ndjson`, `--csv`, `--prometheus` | Select one-shot output format (`--prometheus` / `--format prometheus` emits zero-dependency OpenMetrics text on `run`, `history stats`, `probe`, `sse`, and `quota status`, honoring `--privacy`), or export saved history when paired with `history` / `--history`. |
 | `--format pretty` | Human-readable one-shot report. Use `--format tui` to require dashboard mode. |
 | `--doctor`, `doctor` | Check SQLite storage and terminal support. Add `--offline` to skip Cloudflare's zero-byte reachability probe, `--agent-env` to audit proxy env conflicts/`NO_PROXY` loopback coverage/CA bundles without outbound traffic, `--dual-stack` for local IPv4/IPv6/VPN inspection, and `--loopback-port PORT` for `127.0.0.1` vs `::1` listener parity. |
 | `--save` | Automatically save completed results (and dashboard preference changes) for this invocation only. |
@@ -126,3 +126,11 @@ wirepulse --offline support-summary
 | Clipped display or `Resize to 40x12` | Enlarge the terminal to at least `40 × 12`, or run headless with `--cli` / `history`. |
 | Exit code `3` | A policy denied the operation (`--offline` blocked network use, or `history prune` requires `--save`). |
 | Corrupt SQLite warning in `--doctor` | Back up `~/.wirepulse/history.db` or pass `--db /path/to/new.db`. `support-summary` and `--doctor` remain safe to run. |
+
+
+## Multi-account discovery, quotas, and composite routing
+
+- `wirepulse accounts list [--provider <PROVIDER>] [--json] [--privacy]` — discover non-secret multi-account slots across 10 provider families (`google`, `anthropic`, `openai`, `xai`, `github`, `muse`, `kimi`, `alibaba`, `ollama`, `mistral`) via Tier-1 read-only CLI checks (`claude`, `opencode`, `gh`, `ollama`), symlink-checked `~/.gemini/google_accounts.json`, and the local `0600` registry (`~/.wirepulse/accounts.json`).
+- `wirepulse accounts add --provider <P> --account <ID> [--tier <T>] [--active] [--remaining-pct <0-100>]` and `wirepulse accounts remove --provider <P> --account <ID>` — manage non-secret account entries in `~/.wirepulse/accounts.json` (denied with exit code `3` under `--no-save`).
+- `wirepulse quota status [--provider <P>] [--json|--prometheus] [--privacy]` — inspect active quota windows, OAuth TTLs, and provenance, or emit OpenMetrics gauges (`wirepulse_provider_account_active`, `wirepulse_provider_quota_remaining_pct`, `wirepulse_provider_quota_reset_seconds`, `wirepulse_provider_oauth_ttl_seconds`).
+- `wirepulse route recommend [--provider <P>] [--model <M>] [--min-quota-pct <PCT>] [--min-oauth-ttl-secs <SECS>] [--json]` — rank eligible provider/account slots by active quota headroom, OAuth TTL, plan tier, and latency policy.

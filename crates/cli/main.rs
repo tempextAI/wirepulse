@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod accounts_cmd;
 mod catalog;
 mod harness;
 mod history;
@@ -638,6 +639,24 @@ async fn dispatch_without_prefs(
         Action::Models(models_cmd) => {
             let settings = Settings::load_without_prefs(args)?;
             Ok(Some(models_cmd::run(args, &settings, models_cmd).await?))
+        }
+        Action::Accounts(accounts_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                accounts_cmd::run_accounts(args, &settings, accounts_cmd).await?,
+            ))
+        }
+        Action::Quota(quota_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                accounts_cmd::run_quota(args, &settings, quota_cmd).await?,
+            ))
+        }
+        Action::Route(route_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                accounts_cmd::run_route(args, &settings, route_cmd).await?,
+            ))
         }
         Action::Mcp(mcp_cmd) => {
             let settings = Settings::load_without_prefs(args)?;

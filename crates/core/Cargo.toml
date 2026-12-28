@@ -13,7 +13,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 wirepulse-engine.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
