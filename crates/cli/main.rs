@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 mod accounts_cmd;
+mod card;
 mod catalog;
+mod diff_cmd;
 mod harness;
 mod history;
 mod mcp;
+mod mcp_diag;
 mod models_cmd;
+mod net_diag_cmd;
 mod options;
 mod peer_cmd;
 mod probe;
@@ -14,6 +18,7 @@ mod report;
 mod routes;
 mod sla;
 mod sse_cmd;
+mod statusline;
 mod support;
 mod trace_file;
 #[cfg(feature = "tui")]
@@ -669,6 +674,43 @@ async fn dispatch_without_prefs(
         Action::Peer(peer_cmd) => {
             let settings = Settings::load_without_prefs(args)?;
             Ok(Some(peer_cmd::run(args, &settings, peer_cmd).await?))
+        }
+        other => dispatch_diagnostics_without_prefs(args, other).await,
+    }
+}
+
+async fn dispatch_diagnostics_without_prefs(
+    args: &Options,
+    cmd: &Action,
+) -> Result<Option<ExitCode>> {
+    match cmd {
+        Action::Tls(tls_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(net_diag_cmd::run_tls(args, &settings, tls_cmd).await?))
+        }
+        Action::Proto(proto_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                net_diag_cmd::run_proto(args, &settings, proto_cmd).await?,
+            ))
+        }
+        Action::LocalProbe(lp_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                net_diag_cmd::run_local_probe(args, &settings, lp_cmd).await?,
+            ))
+        }
+        Action::Statusline(sl_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(statusline::run(args, &settings, sl_cmd)?))
+        }
+        Action::Card(card_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(card::run(args, &settings, card_cmd)?))
+        }
+        Action::Diff(diff_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(diff_cmd::run(args, &settings, diff_cmd)?))
         }
         _ => Ok(None),
     }

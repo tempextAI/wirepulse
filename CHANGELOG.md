@@ -5,6 +5,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-29
+
+### Added
+
+- **Deep TLS and session resumption audit (`wirepulse tls <URL>`, `TlsAuditGrant`, MCP `tls_audit`):** Pure `tokio-rustls` handshake audit reporting protocol version, cipher suite, ALPN, negotiated key-exchange group (`X25519`/`secp256r1`/`secp384r1` under the default cross-platform `ring` backend, plus ML-KEM detection and classical-only middlebox fallback when using an ML-KEM crypto provider), leaf certificate SHA-256 fingerprint, certificate chain length, and opt-in `--resumption` reading TLS 1.3 post-handshake `NewSessionTicket` frames. Fails closed on `--offline` (exit `3`), `--proxy`/`--use-env-proxy`, and `--allow-insecure-http`.
+- **HTTP/2 multiplex and stateless QUIC UDP/443 probe (`wirepulse proto <URL>`, `ProtoProbeGrant`, MCP `proto_probe`):** Negotiates `h2` ALPN, sends the RFC 9113 client preface and `SETTINGS` frame, validates `stream_id == 0`, and records `h2_max_concurrent_streams`, `h2_initial_window_size`, `h2_max_frame_size`, and `alpn_downgrade`. Opt-in `--quic-udp` sends a stateless 1200-byte RFC 9000 greased-version Initial datagram with an ephemeral non-PII DCID, parses QUIC Version Negotiation responses, and separates ICMP `ConnectionRefused` from silent UDP/443 blackholes.
+- **Zero-credential local inference fleet radar (`wirepulse local-probe`, `LocalProbeGrant`, MCP `local_probe`):** Discovers loaded and available models, VRAM residency, and warm HTTP TTFT across Ollama (`/api/ps`, `/api/tags`) and OpenAI-compatible MLX/oMLX/llama.cpp (`/v1/models`) runtimes on loopback (`127.0.0.1:{11434,8080,8000}`) or opt-in `--allow-lan` private/CGNAT/ULA hosts with single-resolve DNS pinning, isolated OS TLS roots, OpenMetrics `--prometheus` gauges, and privacy redaction.
+- **Offline WCAG AA Pulse Cards and GitHub Action workflow (`wirepulse card`, `examples/wirepulse-action.yml`, MCP `speed_card`):** Renders privacy-safe Markdown (`$GITHUB_STEP_SUMMARY`), XML-escaped SVG, ANSI terminal cards, and redacted JSON directly from saved history or JSON snapshots with `--dry-run` no-write safety, `--no-save` exit `3`, atomic output writes, and symlink refusal.
+- **Offline A/B environment and vantage diff (`wirepulse diff`, MCP `speed_diff`):** Compares two saved run IDs or JSON files offline and classifies `proxy_or_tls_fault`, `local_path_fault`, `upstream_edge_degraded`, `throughput_regression`, `improved`, or `stable`.
+- **Zero-packet statusline micro-pill (`wirepulse statusline`, MCP `speed_statusline`):** Emits a compact offline prompt summary for Starship, tmux, Zellij, and shell prompts with zero network traffic or subprocess spawns.
+- **Expanded 18-tool stdio MCP server (`wirepulse mcp`):** Added three offline read-only tools (`speed_statusline`, `speed_card`, `speed_diff`) and three fail-closed opt-in network tools (`tls_audit`, `proto_probe`, `local_probe`), bringing the server to `18` tools (`11` offline read-only + `7` opt-in).
+
 ## [1.6.0] - 2026-12-28
 
 ### Added

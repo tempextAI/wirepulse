@@ -47,13 +47,13 @@ struct RpcRequest {
 }
 
 #[derive(Clone, Copy)]
-struct McpPolicy {
-    offline: bool,
-    no_save: bool,
-    allow_probes: bool,
-    allow_refresh: bool,
-    allow_local: bool,
-    allow_insecure_http: bool,
+pub(crate) struct McpPolicy {
+    pub(crate) offline: bool,
+    pub(crate) no_save: bool,
+    pub(crate) allow_probes: bool,
+    pub(crate) allow_refresh: bool,
+    pub(crate) allow_local: bool,
+    pub(crate) allow_insecure_http: bool,
 }
 
 fn negotiate_protocol(params: &Value) -> &'static str {
@@ -66,7 +66,7 @@ fn negotiate_protocol(params: &Value) -> &'static str {
 }
 
 fn tool_definitions() -> Value {
-    json!({
+    let mut doc = json!({
         "tools": [
             {
                 "name": "speed_routes",
@@ -262,7 +262,11 @@ fn tool_definitions() -> Value {
                 }
             }
         ]
-    })
+    });
+    if let Some(arr) = doc.get_mut("tools").and_then(Value::as_array_mut) {
+        arr.extend(crate::mcp_diag::extra_tool_definitions());
+    }
+    doc
 }
 
 fn mcp_tool_result(payload: &Value, is_error: bool) -> Value {
@@ -923,7 +927,12 @@ async fn dispatch_tool(
         "endpoint_probe" => tool_endpoint_probe(arguments, settings, policy).await,
         "sse_probe" => tool_sse_probe(arguments, settings, policy).await,
         "models_verify" => tool_models_verify(arguments, settings, policy).await,
-        other => Err(format!("Unknown MCP tool `{other}`")),
+        other => {
+            match crate::mcp_diag::dispatch_diag_tool(other, arguments, settings, policy).await {
+                Some(res) => res,
+                None => Err(format!("Unknown MCP tool `{other}`")),
+            }
+        }
     };
     match outcome {
         Ok(val) => mcp_tool_result(&val, false),
@@ -1125,12 +1134,18 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .ok_or("tools array missing")?;
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 18);
         for expected in [
             "sse_probe",
             "accounts_list",
             "quota_status",
             "routing_recommend",
+            "speed_statusline",
+            "speed_card",
+            "speed_diff",
+            "tls_audit",
+            "proto_probe",
+            "local_probe",
         ] {
             assert!(
                 tools

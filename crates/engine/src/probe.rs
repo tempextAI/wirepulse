@@ -35,7 +35,7 @@ const MAX_DESCRIPTION_CHARS: usize = 240;
 const MAX_EFFORT_LEVELS: usize = 12;
 const MAX_MODALITIES: usize = 8;
 const MAX_COMPAT_FLAGS: usize = 12;
-const SAMPLE_TIMEOUT: Duration = crate::time_limit(Duration::from_secs(5));
+pub(crate) const SAMPLE_TIMEOUT: Duration = crate::time_limit(Duration::from_secs(5));
 
 /// Curated, transparent target groups inspectable offline with `--dry-run`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -806,7 +806,7 @@ impl ProbeReport {
     }
 }
 
-fn round1(value: f64) -> f64 {
+pub(crate) fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 

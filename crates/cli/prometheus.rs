@@ -569,6 +569,58 @@ pub fn write_quotas(out: &mut impl Write, quotas: &[QuotaSnapshot], private: boo
     Ok(())
 }
 
+/// Emit Prometheus gauges for zero-credential local/LAN inference fleet discovery.
+pub fn write_local_probe(
+    out: &mut impl Write,
+    report: &wirepulse_core::LocalProbeReport,
+) -> Result<()> {
+    let prefix = metric_prefix();
+    let mut reach_samples = Vec::with_capacity(report.endpoints.len());
+    let mut ttft_samples = Vec::with_capacity(report.endpoints.len());
+    let mut loaded_samples = Vec::with_capacity(report.endpoints.len());
+    let mut vram_samples = Vec::with_capacity(report.endpoints.len());
+
+    for ep in &report.endpoints {
+        let labels = vec![
+            ("host", ep.host.clone()),
+            ("port", ep.port.to_string()),
+            ("runtime", ep.runtime.clone()),
+        ];
+        reach_samples.push((labels.clone(), if ep.reachable { 1.0 } else { 0.0 }));
+        if let Some(ttft) = ep.ttft_ms {
+            ttft_samples.push((labels.clone(), ttft));
+        }
+        loaded_samples.push((labels.clone(), ep.loaded_count as f64));
+        vram_samples.push((labels, ep.total_vram_bytes as f64));
+    }
+
+    write_series_gauge(
+        out,
+        &format!("{prefix}_local_inference_reachable"),
+        "1 if the local/LAN inference runtime responded, else 0.",
+        &reach_samples,
+    )?;
+    write_series_gauge(
+        out,
+        &format!("{prefix}_local_inference_ttft_ms"),
+        "Warm HTTP time-to-first-byte in milliseconds for local/LAN inference metadata.",
+        &ttft_samples,
+    )?;
+    write_series_gauge(
+        out,
+        &format!("{prefix}_local_inference_loaded_models"),
+        "Number of currently loaded models reported by the local/LAN runtime.",
+        &loaded_samples,
+    )?;
+    write_series_gauge(
+        out,
+        &format!("{prefix}_local_inference_vram_bytes"),
+        "Reported resident VRAM usage in bytes for loaded local models.",
+        &vram_samples,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

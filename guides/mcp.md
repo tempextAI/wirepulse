@@ -34,10 +34,16 @@ Protocol versions supported: `2025-11-25` (default), `2025-06-18`, `2025-03-26`,
 | `accounts_list` | No | None | `provider`, `privacy` (default `true`; cannot override operator `--privacy`) |
 | `quota_status` | No | None | `provider`, `privacy` (default `true`; cannot override operator `--privacy`) |
 | `routing_recommend` | No | None | `provider`, `model`, `min_quota_pct`, `min_oauth_ttl_secs`, `privacy` (default `true`; cannot override operator `--privacy`) |
+| `speed_statusline` | No | None | None (zero-packet offline pill and summary) |
+| `speed_card` | No | None | `privacy` (default `true`; cannot override operator `--privacy`) |
+| `speed_diff` | No | None | `left_id`, `right_id`, `privacy` (default `true`; cannot override operator `--privacy`) |
 | `models_refresh` | Yes | `--allow-refresh` | `dry_run` (`true` works offline without opt-in) |
 | `endpoint_probe` | Yes | `--allow-probes` | `preset` (`ai` or `dev`), `targets`, `count` (`1..=30`), `hops`, `privacy`, `dry_run` |
 | `sse_probe` | Yes | `--allow-probes` | `url`, `max_events` (`1..=200`), `timeout_ms`, `privacy`, `dry_run` |
 | `models_verify` | Yes | `--allow-probes` (+ `--allow-refresh` if `refresh: true`) | `preset`, `targets`, filter fields, `count`, `hops`, `refresh`, `dry_run` |
+| `tls_audit` | Yes | `--allow-probes` | `target`, `resumption`, `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
+| `proto_probe` | Yes | `--allow-probes` | `target`, `quic_udp`, `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
+| `local_probe` | Yes | `--allow-probes` | `hosts` (max `16`), `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
 
 ## Client configuration examples
 

@@ -18,6 +18,9 @@ struct ModeFlags {
     is_models_verify: bool,
     is_mcp: bool,
     is_sse: bool,
+    is_tls: bool,
+    is_proto: bool,
+    is_local_probe: bool,
     is_quota: bool,
     is_routes_probe: bool,
     is_one_shot: bool,
@@ -51,6 +54,9 @@ impl ModeFlags {
         );
         let is_mcp = matches!(args.command, Some(Action::Mcp(_)));
         let is_sse = matches!(args.command, Some(Action::Sse(_)));
+        let is_tls = matches!(args.command, Some(Action::Tls(_)));
+        let is_proto = matches!(args.command, Some(Action::Proto(_)));
+        let is_local_probe = matches!(args.command, Some(Action::LocalProbe(_)));
         let is_quota = matches!(args.command, Some(Action::Quota(_)));
         let is_routes_probe = matches!(args.command, Some(Action::Routes { probe: true }));
         let is_one_shot = !args.man
@@ -71,6 +77,9 @@ impl ModeFlags {
             is_models_verify,
             is_mcp,
             is_sse,
+            is_tls,
+            is_proto,
+            is_local_probe,
             is_quota,
             is_routes_probe,
             is_one_shot,
@@ -93,8 +102,15 @@ fn check_transport_and_doctor(args: &Options, m: ModeFlags) -> Result<()> {
     if (args.agent_env || args.dual_stack || !args.loopback_port.is_empty()) && !m.is_doctor {
         return Err("--agent-env, --dual-stack and --loopback-port apply only to doctor".into());
     }
-    let has_transport =
-        args.proxy.is_some() || args.use_env_proxy || !args.ca_cert.is_empty() || args.use_env_ca;
+    let has_proxy = args.proxy.is_some() || args.use_env_proxy;
+    let has_ca = !args.ca_cert.is_empty() || args.use_env_ca;
+    if has_proxy && (m.is_tls || m.is_proto) {
+        return Err(
+            "--proxy and --use-env-proxy are not supported on direct `tls` or `proto` audits"
+                .into(),
+        );
+    }
+    let has_transport = has_proxy || has_ca;
     let allowed_none = args.command.is_none() && args.history.is_none() && !args.man;
     let is_tui_launch = allowed_none
         && !args.cli
@@ -123,6 +139,8 @@ fn check_transport_and_doctor(args: &Options, m: ModeFlags) -> Result<()> {
         && !m.is_models
         && !m.is_mcp
         && !m.is_sse
+        && !m.is_tls
+        && !m.is_proto
         && !m.is_one_shot
         && !allowed_none
         && !matches!(
@@ -131,7 +149,7 @@ fn check_transport_and_doctor(args: &Options, m: ModeFlags) -> Result<()> {
         )
     {
         return Err(
-            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, routes, probe, models, mcp, sse, doctor and config"
+            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, routes, probe, tls, proto, models, mcp, sse, doctor and config"
                 .into(),
         );
     }
@@ -219,22 +237,34 @@ fn check_stream_peer_and_trace(args: &Options, m: ModeFlags) -> Result<()> {
             return Err("--peer cannot be combined with --fallback".into());
         }
     }
+    if args.allow_insecure_http && (m.is_tls || m.is_proto || m.is_local_probe) {
+        return Err("--allow-insecure-http does not apply to tls, proto, or local-probe".into());
+    }
     if (args.allow_local || args.allow_insecure_http)
         && !m.is_probe
         && !m.is_models_verify
         && !m.is_mcp
         && !m.is_sse
+        && !m.is_tls
+        && !m.is_proto
+        && !m.is_local_probe
         && !(m.is_one_shot && args.peer.is_some())
     {
         return Err(
-            "--allow-local and --allow-insecure-http apply only to probe, models verify, mcp, sse and run --peer"
+            "--allow-local and --allow-insecure-http apply only to probe, tls, proto, local-probe, models verify, mcp, sse and run --peer"
                 .into(),
         );
     }
     if m.format == Some(Format::Prometheus) {
-        if !m.is_one_shot && !m.is_stats && !m.is_probe && !m.is_sse && !m.is_quota {
+        if !m.is_one_shot
+            && !m.is_stats
+            && !m.is_probe
+            && !m.is_sse
+            && !m.is_quota
+            && !m.is_local_probe
+        {
             return Err(
-                "--prometheus applies only to one-shot runs, history stats, probe, sse and quota"
+                "--prometheus applies only to one-shot runs, history stats, probe, sse, local-probe and quota"
                     .into(),
             );
         }

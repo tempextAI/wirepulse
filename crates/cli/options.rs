@@ -505,12 +505,99 @@ pub enum RouteAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
+pub enum StatuslineStyle {
+    #[default]
+    Text,
+    Ansi,
+    Json,
+}
+
+#[derive(Args)]
+pub struct StatuslineCommand {
+    /// Output style (`text`, `ansi`, or `json`).
+    #[arg(long, default_value = "text", value_enum)]
+    pub style: StatuslineStyle,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
+pub enum CardFormat {
+    #[default]
+    Markdown,
+    Svg,
+    Ansi,
+    Json,
+}
+
+#[derive(Args)]
+pub struct CardCommand {
+    /// Card format (`markdown`, `svg`, `ansi`, or `json`).
+    #[arg(long = "card-format", default_value = "markdown", value_enum)]
+    pub card_format: CardFormat,
+    /// Optional saved JSON run input file or `-` for stdin (defaults to latest SQLite run).
+    #[arg(long, value_name = "PATH|-")]
+    pub input: Option<PathBuf>,
+    /// Optional output file path (denied under --no-save; symlink-refused).
+    #[arg(long, short = 'o', value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct DiffCommand {
+    /// Baseline run ID in SQLite or JSON file path (omit both --left and --right to diff latest two runs).
+    #[arg(long, value_name = "ID_OR_PATH")]
+    pub left: Option<String>,
+    /// Candidate run ID in SQLite or JSON file path.
+    #[arg(long, value_name = "ID_OR_PATH")]
+    pub right: Option<String>,
+}
+
+#[derive(Args)]
+pub struct TlsCommand {
+    /// Target HTTPS host or URL.
+    pub target: String,
+    /// Run a second pinned TLS handshake to test session resumption and speedup.
+    #[arg(long)]
+    pub resumption: bool,
+}
+
+#[derive(Args)]
+pub struct ProtoCommand {
+    /// Target HTTPS host or URL.
+    pub target: String,
+    /// Send a stateless RFC 9000 greased-version 1200-byte QUIC UDP datagram to test UDP/443 reachability.
+    #[arg(long)]
+    pub quic_udp: bool,
+}
+
+#[derive(Args)]
+pub struct LocalProbeCommand {
+    /// Explicit local or LAN inference host URL (repeatable; defaults to 127.0.0.1:11434, :8080, :8000).
+    #[arg(long = "host", value_name = "URL", action = ArgAction::Append)]
+    pub hosts: Vec<String>,
+    /// Permit non-loopback LAN or Tailscale hosts (metadata and link-local ranges stay blocked).
+    #[arg(long)]
+    pub allow_lan: bool,
+}
+
 #[derive(Subcommand)]
 pub enum Action {
     /// Run a speed test. Also available as --cli.
     Run,
     /// Measure edge transport latency, routing hops, and QoS to AI/API providers or developer endpoints.
     Probe(ProbeCommand),
+    /// Audit TLS version, cipher, ALPN, key exchange, middlebox intolerance, and resumption.
+    Tls(Box<TlsCommand>),
+    /// Probe HTTP/2 ALPN multiplex SETTINGS and stateless QUIC UDP/443 reachability.
+    Proto(Box<ProtoCommand>),
+    /// Discover zero-credential local/LAN Ollama, MLX, oMLX, and llama.cpp models and VRAM residency.
+    LocalProbe(Box<LocalProbeCommand>),
+    /// Emit a fast zero-packet statusline micro-pill for Starship, tmux, Zellij, or terminal prompts.
+    Statusline(Box<StatuslineCommand>),
+    /// Generate an offline WCAG AA Markdown, SVG, or ANSI proof card from a run.
+    Card(Box<CardCommand>),
+    /// Compare two runs or JSON measurement files offline to isolate local, proxy, or edge regressions.
+    Diff(Box<DiffCommand>),
     /// Query cached model specifications, refresh models.dev on demand, or verify endpoints and models together.
     Models(Box<ModelsCommand>),
     /// List or manage multi-account AI provider slots across all 10 provider families.

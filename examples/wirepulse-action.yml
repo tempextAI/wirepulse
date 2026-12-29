@@ -1,0 +1,35 @@
+# Drop-in GitHub Actions workflow template for WirePulse CI proof cards.
+# Runs an explicit privacy-redacted measurement and appends a WCAG AA
+# Markdown Pulse Card directly to $GITHUB_STEP_SUMMARY.
+name: wirepulse-network-proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      size_mb:
+        description: "Payload size in decimal MB (25, 50, or 100)"
+        default: "25"
+        required: false
+
+jobs:
+  network-proof:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Install WirePulse
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/tempextAI/wirepulse/v1.7.0/packaging/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run privacy-redacted speed test and write proof card
+        run: |
+          wirepulse run --size "${{ inputs.size_mb || '25' }}" --privacy --no-save --json > run.json
+          wirepulse card --input run.json --card-format markdown --privacy >> "$GITHUB_STEP_SUMMARY"
+          wirepulse card --input run.json --card-format svg --privacy --output wirepulse-card.svg
+
+      - name: Upload SVG proof card artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wirepulse-proof-card
+          path: wirepulse-card.svg
