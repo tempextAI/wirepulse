@@ -6,13 +6,16 @@ mod env_diag;
 mod events;
 mod hops;
 mod loaded;
+mod local_probe;
 mod model_catalog;
 mod peer;
 mod probe;
 mod profile;
+mod proto_probe;
 mod qos;
 mod route;
 mod sse;
+mod tls_audit;
 mod trace;
 mod transfer;
 mod transport;
@@ -29,6 +32,11 @@ pub use hops::{
     trace_hops,
 };
 pub use loaded::MAX_LOADED_PROBES_PER_DIRECTION;
+pub use local_probe::{
+    LOCAL_PROBE_TIMEOUT, LocalInferenceEndpoint, LocalModelInfo, LocalProbeOptions,
+    LocalProbeReport, MAX_LOCAL_BODY_BYTES, MAX_LOCAL_HOSTS, default_local_hosts,
+    probe_local_fleet, redact_local_host_url, validate_local_host_url,
+};
 pub use model_catalog::{MAX_MODEL_CATALOG_BYTES, MODEL_CATALOG_URL, fetch_model_catalog};
 pub use peer::{
     DEFAULT_PEER_REQUESTS, DEFAULT_PEER_TTL_SECS, MAX_PEER_BODY_BYTES, MAX_PEER_REQUESTS,
@@ -40,12 +48,17 @@ pub use probe::{
     ProbeTarget, StatusClass, run_probes, run_probes_with_options, sanitize_display_text,
     validate_ip,
 };
+pub use proto_probe::{
+    H2Settings, ProtoProbeOptions, ProtoProbeReport, build_quic_grease_initial,
+    format_quic_version, parse_h2_settings_frame, parse_quic_version_negotiation, probe_proto,
+};
 pub use qos::{QosBand, QosInput, TransportQos, TransportQosFactors, compute_transport_qos};
 pub use route::Route;
 pub use sse::{
     DEFAULT_SSE_EVENTS, MAX_SSE_BYTES, MAX_SSE_DURATION, MAX_SSE_EVENTS, SseOptions, SseReport,
     probe_sse,
 };
+pub use tls_audit::{TlsAuditOptions, TlsAuditReport, audit_tls};
 pub use trace::{W3cTraceparent, trace_id_from_raw};
 pub use transfer::MAX_STREAMS;
 pub use transport::{

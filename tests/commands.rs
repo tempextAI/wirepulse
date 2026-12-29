@@ -1518,7 +1518,7 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wirepulse");
     assert_eq!(
         lines[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(12)
+        Some(18)
     );
     assert!(
         lines[2]["result"]["tools"]
@@ -2536,5 +2536,238 @@ fn accounts_quota_routing_cli_prometheus_and_mcp_contracts() -> Result<(), Box<d
     assert_eq!(mcp_lines[1]["result"]["isError"], false);
     assert_eq!(mcp_lines[1]["result"]["structuredContent"]["count"], 1);
     assert_eq!(mcp_lines[2]["result"]["isError"], false);
+    Ok(())
+}
+
+#[test]
+fn diagnostics_statusline_card_diff_tls_proto_local_probe_and_mcp()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir()?;
+    let db = home.path().join(".wirepulse").join("history.db");
+
+    // 1. Offline statusline on empty DB emits compact idle pill.
+    let sl_empty = run(home.path(), &["--offline", "--privacy", "statusline"])?;
+    assert!(sl_empty.status.success());
+    let sl_text = String::from_utf8(sl_empty.stdout)?;
+    assert!(sl_text.trim().starts_with("WP idle"));
+
+    // Seed two saved runs into SQLite directly (oldest baseline -> newer regression).
+    let init = run(home.path(), &["--offline", "init"])?;
+    assert!(init.status.success());
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute(
+        "INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps, isp, location, ip, down_mb, up_mb, jitter_ms, server)
+         VALUES ('2026-12-28 10:00', 12.0, 420.0, 180.0, 'SecretISP', 'SecretCity', '198.51.100.10', 25.0, 10.0, 1.2, 'speed.cloudflare.com')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps, isp, location, ip, down_mb, up_mb, jitter_ms, server)
+         VALUES ('2026-12-28 11:00', 54.0, 390.0, 175.0, 'SecretISP', 'SecretCity', '198.51.100.10', 25.0, 10.0, 2.4, 'speed.cloudflare.com')",
+        [],
+    )?;
+    drop(conn);
+
+    // 2. Populated statusline --json has zero PII.
+    let sl_json_out = run(
+        home.path(),
+        &["--offline", "--privacy", "--json", "statusline"],
+    )?;
+    assert!(sl_json_out.status.success());
+    let sl_raw = String::from_utf8(sl_json_out.stdout)?;
+    assert!(!sl_raw.contains("SecretISP") && !sl_raw.contains("198.51.100.10"));
+    let sl_doc: Value = serde_json::from_str(&sl_raw)?;
+    assert_eq!(sl_doc["has_run"], true);
+
+    // 3. Offline Pulse Card (Markdown + SVG + --no-save output refusal exit 3).
+    let card_svg_path = home.path().join("proof-card.svg");
+    let card_denied = run(
+        home.path(),
+        &[
+            "--offline",
+            "--privacy",
+            "--no-save",
+            "card",
+            "--card-format",
+            "svg",
+            "--output",
+            &card_svg_path.display().to_string(),
+        ],
+    )?;
+    assert_eq!(card_denied.status.code(), Some(3));
+    assert!(!card_svg_path.exists());
+
+    // --dry-run card --output must never create a file on disk.
+    let card_dry = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--json",
+            "card",
+            "--card-format",
+            "svg",
+            "--output",
+            &card_svg_path.display().to_string(),
+        ],
+    )?;
+    assert!(card_dry.status.success());
+    assert!(!card_svg_path.exists());
+
+    let card_ok = run(
+        home.path(),
+        &[
+            "--offline",
+            "--privacy",
+            "card",
+            "--card-format",
+            "svg",
+            "--output",
+            &card_svg_path.display().to_string(),
+        ],
+    )?;
+    assert!(card_ok.status.success());
+    let svg = std::fs::read_to_string(&card_svg_path)?;
+    assert!(svg.starts_with("<svg ") && svg.contains("390.0 Mbps"));
+    assert!(!svg.contains("SecretISP") && !svg.contains("198.51.100.10"));
+
+    // 4. Offline A/B diff detects local_path_fault (+42ms ping jump).
+    let diff_out = run(home.path(), &["--offline", "--privacy", "--json", "diff"])?;
+    assert!(diff_out.status.success());
+    let diff_doc: Value = serde_json::from_slice(&diff_out.stdout)?;
+    assert_eq!(diff_doc["verdict"], "local_path_fault");
+    assert_eq!(diff_doc["ping_delta_ms"], 42.0);
+
+    // 5. `tls`, `proto`, and `local-probe` fail closed under --offline (exit 3) and preview with --dry-run.
+    for cmd_args in [
+        vec!["--offline", "tls", "https://api.openai.com"],
+        vec!["--offline", "proto", "https://api.openai.com", "--quic-udp"],
+        vec!["--offline", "local-probe"],
+    ] {
+        let out = run(home.path(), &cmd_args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected exit 3 for {cmd_args:?}"
+        );
+    }
+
+    let tls_dry = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--json",
+            "tls",
+            "https://api.openai.com",
+            "--resumption",
+        ],
+    )?;
+    assert!(tls_dry.status.success());
+    let tls_doc: Value = serde_json::from_slice(&tls_dry.stdout)?;
+    assert_eq!(tls_doc["dry_run"], true);
+    assert_eq!(tls_doc["resumption"], true);
+
+    let proto_dry = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--json",
+            "proto",
+            "https://api.openai.com",
+            "--quic-udp",
+        ],
+    )?;
+    assert!(proto_dry.status.success());
+    let proto_doc: Value = serde_json::from_slice(&proto_dry.stdout)?;
+    assert_eq!(proto_doc["dry_run"], true);
+    assert_eq!(proto_doc["quic_udp"], true);
+
+    // 6. Live loopback mock Ollama server verifies local-probe JSON + Prometheus output.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mock = std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/api/ps") {
+                    r#"{"models":[{"name":"qwen3:32b","size":19000000000,"size_vram":18000000000,"details":{"family":"qwen3","quantization_level":"Q4_K_M"}}]}"#
+                } else {
+                    r#"{"models":[{"name":"qwen3:32b","size":19000000000}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let host_url = format!("http://{addr}");
+    let lp_json = run(home.path(), &["--json", "local-probe", "--host", &host_url])?;
+    assert!(lp_json.status.success());
+    let lp_doc: Value = serde_json::from_slice(&lp_json.stdout)?;
+    assert_eq!(lp_doc["endpoints_reachable"], 1);
+    assert_eq!(lp_doc["total_loaded_models"], 1);
+
+    let lp_prom = run(
+        home.path(),
+        &["--prometheus", "local-probe", "--host", &host_url],
+    )?;
+    assert!(lp_prom.status.success());
+    let prom_txt = String::from_utf8(lp_prom.stdout)?;
+    assert!(prom_txt.contains("_local_inference_reachable"));
+    assert!(prom_txt.contains("_local_inference_vram_bytes"));
+    let _ = mock.join();
+
+    // 7. MCP offline server serves speed_statusline, speed_card, speed_diff and denies tls_audit/proto_probe/local_probe.
+    let mcp_input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"speed_statusline\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"speed_card\",\"arguments\":{\"privacy\":true}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"speed_diff\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tls_audit\",\"arguments\":{\"target\":\"https://api.openai.com\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"proto_probe\",\"arguments\":{\"target\":\"https://api.openai.com\",\"dry_run\":true}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"local_probe\",\"arguments\":{\"dry_run\":true}}}\n"
+    );
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--offline", "--privacy", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = mcp.stdin.take() {
+        stdin.write_all(mcp_input.as_bytes())?;
+    }
+    let mcp_out = mcp.wait_with_output()?;
+    assert!(mcp_out.status.success());
+    let replies: Vec<Value> = String::from_utf8(mcp_out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[0]["result"]["structuredContent"]["has_run"], true);
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["verdict"],
+        "local_path_fault"
+    );
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(replies[4]["result"]["isError"], false);
+    assert_eq!(replies[4]["result"]["structuredContent"]["dry_run"], true);
+    assert_eq!(replies[5]["result"]["isError"], false);
+    assert_eq!(replies[5]["result"]["structuredContent"]["dry_run"], true);
     Ok(())
 }

@@ -435,9 +435,35 @@ impl ValidatedTransport {
         self.rustls_config_with_roots(&system_roots())
     }
 
+    /// Build a customizable `rustls::ClientConfig` for deep TLS/ALPN/resumption audits,
+    /// using the same isolated OS + explicit CA trust store.
+    pub(crate) fn build_rustls_config_with_options(
+        &self,
+        alpn_protocols: Vec<Vec<u8>>,
+        classical_only: bool,
+        enable_resumption: bool,
+    ) -> Result<Arc<rustls::ClientConfig>, Error> {
+        self.rustls_config_full(
+            &system_roots(),
+            alpn_protocols,
+            classical_only,
+            enable_resumption,
+        )
+    }
+
     pub(crate) fn rustls_config_with_roots(
         &self,
         system: &[CertificateDer<'static>],
+    ) -> Result<Arc<rustls::ClientConfig>, Error> {
+        self.rustls_config_full(system, vec![b"http/1.1".to_vec()], false, false)
+    }
+
+    fn rustls_config_full(
+        &self,
+        system: &[CertificateDer<'static>],
+        alpn_protocols: Vec<Vec<u8>>,
+        classical_only: bool,
+        enable_resumption: bool,
     ) -> Result<Arc<rustls::ClientConfig>, Error> {
         let mut roots = rustls::RootCertStore::empty();
         for cert in system {
@@ -455,13 +481,17 @@ impl ValidatedTransport {
                 "No usable root certificates found in OS store or CA bundles".into(),
             ));
         }
-        // Reuse the ring backend already locked by reqwest without adding aws-lc-rs.
-        #[allow(
-            deprecated,
-            reason = "P10R-10-EXC: ring provider pinned via reqwest without adding aws-lc-rs"
-        )]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let Ok(cfg_builder) = rustls::ClientConfig::builder_with_provider(provider)
+        // Reuse the ring backend already locked by reqwest for cross-platform builds.
+        #[allow(deprecated)]
+        let mut provider = rustls::crypto::ring::default_provider();
+        if classical_only {
+            provider.kx_groups.retain(|g| {
+                !format!("{:?}", g.name())
+                    .to_ascii_uppercase()
+                    .contains("MLKEM")
+            });
+        }
+        let Ok(cfg_builder) = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
         else {
             return Err(Error::Tls);
@@ -469,7 +499,10 @@ impl ValidatedTransport {
         let mut cfg = cfg_builder
             .with_root_certificates(roots)
             .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.alpn_protocols = alpn_protocols;
+        if enable_resumption {
+            cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
+        }
         Ok(Arc::new(cfg))
     }
 }
