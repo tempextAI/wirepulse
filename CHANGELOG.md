@@ -5,6 +5,17 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-31
+
+### Added
+
+- **RFC 6455 WebSocket upgrade and ping/pong jitter probe (`wirepulse ws <URL>`, `WsProbeGrant`, MCP `ws_probe`, `peer serve /__ws`):** Pure-Rust RFC 6455 handshake (`Sec-WebSocket-Accept` verification), masked `PING`/`PONG` RTT and jitter sampling (`1..=30` pings, `0..=125` B payload per RFC 6455 §5.5), `wss://` default (`ws://` opt-in via `--allow-insecure-http`), single-resolve SSRF pinning, and a bounded loopback echo endpoint at `peer serve /__ws` with zero new crate dependencies.
+- **Happy-Eyeballs dual-stack race and opt-in DoH Anycast drift (`wirepulse path <URL>`, `PathProbeGrant`, MCP `path_probe`):** Races IPv4 and IPv6 TCP connections to report winning family, latency delta, and single-family fallback, plus opt-in `--doh` / `--doh-url` RFC 8484 / RFC 1035 wire-format DNS-over-HTTPS comparison against OS-stub answers to surface split-horizon DNS and Anycast edge drift.
+- **Zero-credential MCP server latency and schema-tax probe (`wirepulse mcp-probe`, `McpHttpProbeGrant`, MCP `mcp_probe`):** Measures Streamable HTTP (`--url`) or explicitly authorized local stdio (`--stdio ... --allow-exec`) MCP server `initialize` / `ping` / `tools/list` latency, `Mcp-Session-Id` header presence, dirty non-JSON stdout bytes, and estimated tool-schema prompt token tax. Stdio execution is never exposed through the MCP server.
+- **Offline multi-agent tiered cost estimator (`wirepulse models estimate`, MCP `models_estimate`):** Estimates per-turn and multi-agent multi-turn USD cost offline using local tiered pricing metadata (`inputTokensAbove` / context tiers, prompt cache reads/writes) and ranks cheaper capability-matching alternatives with zero network traffic.
+- **Declarative diagnostic playbooks with JUnit XML and SARIF 2.1.0 (`wirepulse playbook`, MCP `playbook_validate`):** Runs `.wirepulse.toml` or JSON check suites (`statusline`, `history_sla`, `tls`, `proto`, `ws`, `path`, `local_probe`, `mcp_http`) with CI-friendly exit codes and XML-escaped JUnit XML or SARIF 2.1.0 scorecards (honoring `--no-save` exit `3` and atomic symlink-refusing output writes).
+- **Expanded 23-tool stdio MCP server (`wirepulse mcp`):** Added two offline read-only tools (`models_estimate`, `playbook_validate`) and three fail-closed opt-in network tools (`ws_probe`, `path_probe`, `mcp_probe`), bringing the server to `23` tools (`13` offline read-only + `10` opt-in) with zero new dependencies.
+
 ## [1.7.0] - 2026-12-29
 
 ### Added

@@ -30,7 +30,7 @@ pub(crate) fn responsiveness_for(m: &Measurement) -> Option<Responsiveness> {
     )
 }
 
-fn xml_escape(input: &str) -> String {
+pub(crate) fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
         match c {
@@ -267,7 +267,7 @@ pub fn render_ansi(run: &Run, private: bool, color: bool) -> String {
     )
 }
 
-fn write_card_output(path: &Path, body: &str) -> Result<()> {
+pub(crate) fn write_card_output(path: &Path, body: &str) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -314,7 +314,7 @@ fn write_card_output(path: &Path, body: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-const fn platform_nofollow_nonblock() -> i32 {
+pub(crate) const fn platform_nofollow_nonblock() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

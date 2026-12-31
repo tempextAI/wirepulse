@@ -21,6 +21,10 @@ struct ModeFlags {
     is_tls: bool,
     is_proto: bool,
     is_local_probe: bool,
+    is_ws: bool,
+    is_path: bool,
+    is_mcp_probe: bool,
+    is_playbook: bool,
     is_quota: bool,
     is_routes_probe: bool,
     is_one_shot: bool,
@@ -57,6 +61,10 @@ impl ModeFlags {
         let is_tls = matches!(args.command, Some(Action::Tls(_)));
         let is_proto = matches!(args.command, Some(Action::Proto(_)));
         let is_local_probe = matches!(args.command, Some(Action::LocalProbe(_)));
+        let is_ws = matches!(args.command, Some(Action::Ws(_)));
+        let is_path = matches!(args.command, Some(Action::Path(_)));
+        let is_mcp_probe = matches!(args.command, Some(Action::McpProbe(_)));
+        let is_playbook = matches!(args.command, Some(Action::Playbook(_)));
         let is_quota = matches!(args.command, Some(Action::Quota(_)));
         let is_routes_probe = matches!(args.command, Some(Action::Routes { probe: true }));
         let is_one_shot = !args.man
@@ -80,10 +88,40 @@ impl ModeFlags {
             is_tls,
             is_proto,
             is_local_probe,
+            is_ws,
+            is_path,
+            is_mcp_probe,
+            is_playbook,
             is_quota,
             is_routes_probe,
             is_one_shot,
         }
+    }
+}
+
+impl ModeFlags {
+    const fn supports_transport(self, args: &Options, allowed_none: bool) -> bool {
+        self.is_doctor
+            || self.is_probe
+            || self.is_models
+            || self.is_mcp
+            || self.is_sse
+            || self.is_tls
+            || self.is_proto
+            || self.is_ws
+            || self.is_path
+            || self.is_mcp_probe
+            || self.is_playbook
+            || self.is_one_shot
+            || allowed_none
+            || matches!(
+                args.command,
+                Some(Action::Run | Action::Routes { .. } | Action::Config { .. })
+            )
+    }
+
+    const fn forbids_direct_proxy(self) -> bool {
+        self.is_tls || self.is_proto || self.is_ws || self.is_path
     }
 }
 
@@ -104,9 +142,9 @@ fn check_transport_and_doctor(args: &Options, m: ModeFlags) -> Result<()> {
     }
     let has_proxy = args.proxy.is_some() || args.use_env_proxy;
     let has_ca = !args.ca_cert.is_empty() || args.use_env_ca;
-    if has_proxy && (m.is_tls || m.is_proto) {
+    if has_proxy && m.forbids_direct_proxy() {
         return Err(
-            "--proxy and --use-env-proxy are not supported on direct `tls` or `proto` audits"
+            "--proxy and --use-env-proxy are not supported on direct `tls`, `proto`, `ws`, or `path` audits"
                 .into(),
         );
     }
@@ -133,23 +171,9 @@ fn check_transport_and_doctor(args: &Options, m: ModeFlags) -> Result<()> {
     if args.harness.is_some() && !m.is_probe && !m.is_models && !is_tui_launch {
         return Err("--harness applies only to probe, models, or the interactive dashboard".into());
     }
-    if has_transport
-        && !m.is_doctor
-        && !m.is_probe
-        && !m.is_models
-        && !m.is_mcp
-        && !m.is_sse
-        && !m.is_tls
-        && !m.is_proto
-        && !m.is_one_shot
-        && !allowed_none
-        && !matches!(
-            args.command,
-            Some(Action::Run | Action::Routes { .. } | Action::Config { .. })
-        )
-    {
+    if has_transport && !m.supports_transport(args, allowed_none) {
         return Err(
-            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, routes, probe, tls, proto, models, mcp, sse, doctor and config"
+            "--proxy, --use-env-proxy, --ca-cert and --use-env-ca apply only to run, routes, probe, tls, proto, ws, path, mcp-probe, playbook, models, mcp, sse, doctor and config"
                 .into(),
         );
     }
@@ -248,10 +272,14 @@ fn check_stream_peer_and_trace(args: &Options, m: ModeFlags) -> Result<()> {
         && !m.is_tls
         && !m.is_proto
         && !m.is_local_probe
+        && !m.is_ws
+        && !m.is_path
+        && !m.is_mcp_probe
+        && !m.is_playbook
         && !(m.is_one_shot && args.peer.is_some())
     {
         return Err(
-            "--allow-local and --allow-insecure-http apply only to probe, tls, proto, local-probe, models verify, mcp, sse and run --peer"
+            "--allow-local and --allow-insecure-http apply only to probe, tls, proto, local-probe, ws, path, mcp-probe, playbook, models verify, mcp, sse and run --peer"
                 .into(),
         );
     }

@@ -7,7 +7,9 @@ mod events;
 mod hops;
 mod loaded;
 mod local_probe;
+mod mcp_probe;
 mod model_catalog;
+mod path_probe;
 mod peer;
 mod probe;
 mod profile;
@@ -19,6 +21,7 @@ mod tls_audit;
 mod trace;
 mod transfer;
 mod transport;
+mod ws_probe;
 
 pub use env_diag::{
     AgentEnvReport, CaBundleCheck, CaBundleStatus, DualStackReport, EnvIssue, IssueSeverity,
@@ -37,7 +40,15 @@ pub use local_probe::{
     LocalProbeReport, MAX_LOCAL_BODY_BYTES, MAX_LOCAL_HOSTS, default_local_hosts,
     probe_local_fleet, redact_local_host_url, validate_local_host_url,
 };
+pub use mcp_probe::{
+    MAX_MCP_PROBE_BYTES, MCP_HTTP_STEP_TIMEOUT, McpHttpProbeOptions, McpProbeReport,
+    extract_jsonrpc_value, measure_tools_schema_tax, probe_mcp_http,
+};
 pub use model_catalog::{MAX_MODEL_CATALOG_BYTES, MODEL_CATALOG_URL, fetch_model_catalog};
+pub use path_probe::{
+    DEFAULT_DOH_URL, PathProbeOptions, PathProbeReport, build_dns_query, parse_dns_response,
+    probe_path,
+};
 pub use peer::{
     DEFAULT_PEER_REQUESTS, DEFAULT_PEER_TTL_SECS, MAX_PEER_BODY_BYTES, MAX_PEER_REQUESTS,
     MAX_PEER_TTL_SECS, MIN_PEER_TTL_SECS, PeerListener, PeerServerConfig, PeerServerSummary,
@@ -64,6 +75,10 @@ pub use transfer::MAX_STREAMS;
 pub use transport::{
     MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, ProxyMode, TransportConfig, ValidatedTransport,
     redacted_proxy_url, trim_idle_caches, validate_proxy_url,
+};
+pub use ws_probe::{
+    DEFAULT_WS_PINGS, MAX_WS_PAYLOAD_BYTES, MAX_WS_PINGS, WsProbeOptions, WsProbeReport,
+    encode_masked_ws_frame, parse_ws_target, probe_ws, ws_accept_key,
 };
 
 use reqwest::{Client, RequestBuilder, StatusCode, header};

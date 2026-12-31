@@ -37,6 +37,8 @@ Protocol versions supported: `2025-11-25` (default), `2025-06-18`, `2025-03-26`,
 | `speed_statusline` | No | None | None (zero-packet offline pill and summary) |
 | `speed_card` | No | None | `privacy` (default `true`; cannot override operator `--privacy`) |
 | `speed_diff` | No | None | `left_id`, `right_id`, `privacy` (default `true`; cannot override operator `--privacy`) |
+| `models_estimate` | No | None | `model`, `provider`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `agents` (`1..=1000`), `turns` (`1..=1000`), `alternatives` (`0..=20`) |
+| `playbook_validate` | No | None | `content` (`.wirepulse.toml` or JSON playbook text, capped at `256 KiB`) |
 | `models_refresh` | Yes | `--allow-refresh` | `dry_run` (`true` works offline without opt-in) |
 | `endpoint_probe` | Yes | `--allow-probes` | `preset` (`ai` or `dev`), `targets`, `count` (`1..=30`), `hops`, `privacy`, `dry_run` |
 | `sse_probe` | Yes | `--allow-probes` | `url`, `max_events` (`1..=200`), `timeout_ms`, `privacy`, `dry_run` |
@@ -44,6 +46,9 @@ Protocol versions supported: `2025-11-25` (default), `2025-06-18`, `2025-03-26`,
 | `tls_audit` | Yes | `--allow-probes` | `target`, `resumption`, `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
 | `proto_probe` | Yes | `--allow-probes` | `target`, `quic_udp`, `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
 | `local_probe` | Yes | `--allow-probes` | `hosts` (max `16`), `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
+| `ws_probe` | Yes | `--allow-probes` | `target`, `pings` (`1..=30`), `payload_bytes` (`0..=125`), `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
+| `path_probe` | Yes | `--allow-probes` | `target`, `doh`, `doh_url`, `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
+| `mcp_probe` | Yes | `--allow-probes` | `url` (Streamable HTTP only; stdio exec is never exposed over MCP), `privacy`, `dry_run`, `timeout_ms` (`1000..=30000`) |
 
 ## Client configuration examples
 

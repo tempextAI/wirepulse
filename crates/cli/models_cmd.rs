@@ -735,5 +735,8 @@ pub async fn run(args: &Options, settings: &Settings, cmd: &ModelsCommand) -> Re
         Some(ModelsAction::Verify(verify_args)) => {
             run_verify(args, settings, verify_args, format).await
         }
+        Some(ModelsAction::Estimate(estimate_args)) => {
+            crate::estimate_cmd::run(args, settings, estimate_args)
+        }
     }
 }

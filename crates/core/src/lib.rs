@@ -5,33 +5,41 @@ pub mod ai_accounts;
 mod diag_grants;
 pub mod proc_contain;
 
-pub use diag_grants::{LocalProbeGrant, MAX_DIAG_GRANT_DURATION, ProtoProbeGrant, TlsAuditGrant};
+pub use diag_grants::{
+    LocalProbeGrant, MAX_DIAG_GRANT_DURATION, McpHttpProbeGrant, PathProbeGrant, ProtoProbeGrant,
+    TlsAuditGrant, WsProbeGrant,
+};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub use wirepulse_engine::{
-    AgentEnvReport, CaBundleCheck, CaBundleStatus, DEFAULT_PEER_REQUESTS, DEFAULT_PEER_TTL_SECS,
-    DEFAULT_PROBE_SAMPLES, DEFAULT_SSE_EVENTS, Diagnostics, DualStackReport, EnvIssue, ErrorClass,
-    EventSink, H2Settings, HOP_TRACE_TIMEOUT, HopEntry, HopTrace, HttpStepEvent, IpFamily,
-    IssueSeverity, LOCAL_PROBE_TIMEOUT, LoadedLatency, LocalInferenceEndpoint, LocalModelInfo,
-    LocalProbeOptions, LocalProbeReport, LoopbackPortCheck, MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES,
-    MAX_HOPS, MAX_LOADED_PROBES_PER_DIRECTION, MAX_LOCAL_BODY_BYTES, MAX_LOCAL_HOSTS,
-    MAX_LOOPBACK_PORTS, MAX_MODEL_CATALOG_BYTES, MAX_PEER_BODY_BYTES, MAX_PEER_REQUESTS,
-    MAX_PEER_TTL_SECS, MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_SSE_BYTES, MAX_SSE_DURATION,
-    MAX_SSE_EVENTS, MAX_STREAMS, MAX_TARGET_MODELS, MIN_PEER_TTL_SECS, MODEL_CATALOG_URL,
-    Measurement, ModelCost, ModelSpec, PeerListener, PeerServerConfig, PeerServerSummary,
-    ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset, ProbeReport,
-    ProbeTarget, Profile, Progress, ProtoProbeOptions, ProtoProbeReport, ProxyCaseConflict,
-    ProxyMode, QosBand, QosInput, Route, RunOptions, SseOptions, SseReport, StatusClass,
-    TlsAuditOptions, TlsAuditReport, TransferDirection, TransportConfig, TransportQos,
-    TransportQosFactors, W3cTraceparent, audit_tls, build_quic_grease_initial,
-    compute_transport_qos, default_local_hosts, fetch_model_catalog, format_quic_version,
-    inspect_agent_env, inspect_dual_stack, measure_peer, new_run_id, now_utc_rfc3339_ms,
-    parse_h2_settings_frame, parse_quic_version_negotiation, parse_traceroute_output, payload,
-    probe, probe_local_fleet, probe_proto, probe_sse, probe_with_transport, proxy_env_present,
+    AgentEnvReport, CaBundleCheck, CaBundleStatus, DEFAULT_DOH_URL, DEFAULT_PEER_REQUESTS,
+    DEFAULT_PEER_TTL_SECS, DEFAULT_PROBE_SAMPLES, DEFAULT_SSE_EVENTS, DEFAULT_WS_PINGS,
+    Diagnostics, DualStackReport, EnvIssue, ErrorClass, EventSink, H2Settings, HOP_TRACE_TIMEOUT,
+    HopEntry, HopTrace, HttpStepEvent, IpFamily, IssueSeverity, LOCAL_PROBE_TIMEOUT, LoadedLatency,
+    LocalInferenceEndpoint, LocalModelInfo, LocalProbeOptions, LocalProbeReport, LoopbackPortCheck,
+    MAX_CA_CERT_BYTES, MAX_CA_CERT_FILES, MAX_HOPS, MAX_LOADED_PROBES_PER_DIRECTION,
+    MAX_LOCAL_BODY_BYTES, MAX_LOCAL_HOSTS, MAX_LOOPBACK_PORTS, MAX_MCP_PROBE_BYTES,
+    MAX_MODEL_CATALOG_BYTES, MAX_PEER_BODY_BYTES, MAX_PEER_REQUESTS, MAX_PEER_TTL_SECS,
+    MAX_PROBE_SAMPLES, MAX_PROBE_TARGETS, MAX_SSE_BYTES, MAX_SSE_DURATION, MAX_SSE_EVENTS,
+    MAX_STREAMS, MAX_TARGET_MODELS, MAX_WS_PAYLOAD_BYTES, MAX_WS_PINGS, MCP_HTTP_STEP_TIMEOUT,
+    MIN_PEER_TTL_SECS, MODEL_CATALOG_URL, McpHttpProbeOptions, McpProbeReport, Measurement,
+    ModelCost, ModelSpec, PathProbeOptions, PathProbeReport, PeerListener, PeerServerConfig,
+    PeerServerSummary, ProbeErrorClass, ProbeOptions, ProbeOutcome, ProbePolicy, ProbePreset,
+    ProbeReport, ProbeTarget, Profile, Progress, ProtoProbeOptions, ProtoProbeReport,
+    ProxyCaseConflict, ProxyMode, QosBand, QosInput, Route, RunOptions, SseOptions, SseReport,
+    StatusClass, TlsAuditOptions, TlsAuditReport, TransferDirection, TransportConfig, TransportQos,
+    TransportQosFactors, W3cTraceparent, WsProbeOptions, WsProbeReport, audit_tls, build_dns_query,
+    build_quic_grease_initial, compute_transport_qos, default_local_hosts, encode_masked_ws_frame,
+    extract_jsonrpc_value, fetch_model_catalog, format_quic_version, inspect_agent_env,
+    inspect_dual_stack, measure_peer, measure_tools_schema_tax, new_run_id, now_utc_rfc3339_ms,
+    parse_dns_response, parse_h2_settings_frame, parse_quic_version_negotiation,
+    parse_traceroute_output, parse_ws_target, payload, probe, probe_local_fleet, probe_mcp_http,
+    probe_path, probe_proto, probe_sse, probe_with_transport, probe_ws, proxy_env_present,
     redact_hop_trace, redact_local_host_url, redacted_proxy_url, sanitize_display_text, trace_hops,
     trace_id_from_raw, trim_idle_caches, validate_ip, validate_local_host_url, validate_proxy_url,
+    ws_accept_key,
 };
 
 pub const NAME: &str = "WirePulse";

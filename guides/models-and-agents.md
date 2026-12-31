@@ -24,6 +24,10 @@ wirepulse --offline --csv models list --provider anthropic
 
 # Filter models inside a credential-free harness feed
 wirepulse --offline --json --targets-json providers.json models list --structured
+
+# Estimate multi-agent, multi-turn USD cost offline with tiered pricing and cheaper alternatives
+wirepulse --offline --json models estimate \
+  --model claude-sonnet-4 --input-tokens 250000 --output-tokens 10000 --agents 2 --turns 5
 ```
 
 ### Explicit on-demand catalogue refresh
