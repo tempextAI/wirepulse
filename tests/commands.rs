@@ -1518,7 +1518,7 @@ fn mcp_stdio_server_enforces_offline_defaults_and_opt_in_probes() -> Result<(), 
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wirepulse");
     assert_eq!(
         lines[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(18)
+        Some(23)
     );
     assert!(
         lines[2]["result"]["tools"]
@@ -2769,5 +2769,392 @@ fn diagnostics_statusline_card_diff_tls_proto_local_probe_and_mcp()
     assert_eq!(replies[4]["result"]["structuredContent"]["dry_run"], true);
     assert_eq!(replies[5]["result"]["isError"], false);
     assert_eq!(replies[5]["result"]["structuredContent"]["dry_run"], true);
+    Ok(())
+}
+
+#[test]
+fn ws_and_path_loopback_probes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir()?;
+
+    for cmd_args in [
+        vec!["--offline", "ws", "wss://api.openai.com/v1/realtime"],
+        vec!["--offline", "path", "https://api.openai.com"],
+        vec![
+            "--offline",
+            "mcp-probe",
+            "--url",
+            "https://api.openai.com/mcp",
+        ],
+        vec![
+            "--offline",
+            "mcp-probe",
+            "--stdio",
+            env!("CARGO_BIN_EXE_wirepulse"),
+        ],
+    ] {
+        let out = run(home.path(), &cmd_args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected exit 3 for {cmd_args:?}"
+        );
+    }
+
+    let ws_dry = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--json",
+            "ws",
+            "wss://api.openai.com/v1/realtime",
+            "--pings",
+            "4",
+            "--payload-bytes",
+            "64",
+        ],
+    )?;
+    assert!(ws_dry.status.success());
+    let ws_dry_doc: Value = serde_json::from_slice(&ws_dry.stdout)?;
+    assert_eq!(ws_dry_doc["dry_run"], true);
+    assert_eq!(ws_dry_doc["pings"], 4);
+
+    let path_dry = run(
+        home.path(),
+        &[
+            "--offline",
+            "--dry-run",
+            "--json",
+            "path",
+            "https://api.openai.com",
+            "--doh",
+        ],
+    )?;
+    assert!(path_dry.status.success());
+    let path_dry_doc: Value = serde_json::from_slice(&path_dry.stdout)?;
+    assert_eq!(path_dry_doc["doh_enabled"], true);
+
+    let mut peer_child = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "peer",
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--ttl-secs",
+            "15",
+            "--max-requests",
+            "5",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let peer_stdout = peer_child.stdout.take().ok_or("missing peer stdout")?;
+    let mut peer_reader = BufReader::new(peer_stdout);
+    let mut banner_line = String::new();
+    peer_reader.read_line(&mut banner_line)?;
+    let banner: Value = serde_json::from_str(banner_line.trim())?;
+    let peer_url = banner["url"].as_str().ok_or("missing peer url")?;
+    let ws_url = format!("{}/__ws", peer_url.replacen("http://", "ws://", 1));
+
+    let ws_live = run(
+        home.path(),
+        &[
+            "--allow-local",
+            "--allow-insecure-http",
+            "--json",
+            "ws",
+            &ws_url,
+            "--pings",
+            "3",
+            "--payload-bytes",
+            "64",
+        ],
+    )?;
+    let _ = peer_child.kill();
+    let _ = peer_child.wait();
+    assert!(
+        ws_live.status.success(),
+        "ws live failed: {}",
+        String::from_utf8_lossy(&ws_live.stderr)
+    );
+    let ws_doc: Value = serde_json::from_slice(&ws_live.stdout)?;
+    assert_eq!(ws_doc["ok"], true);
+    assert_eq!(ws_doc["upgrade_status"], 101);
+    assert_eq!(ws_doc["pongs_received"], 3);
+    assert_eq!(ws_doc["loss_pct"], 0.0);
+
+    let path_listener = TcpListener::bind("127.0.0.1:0")?;
+    let path_addr = path_listener.local_addr()?;
+    let path_srv = std::thread::spawn(move || {
+        let _ = path_listener.accept();
+    });
+    let path_live = run(
+        home.path(),
+        &[
+            "--allow-local",
+            "--allow-insecure-http",
+            "--json",
+            "path",
+            &format!("http://{path_addr}"),
+        ],
+    )?;
+    let _ = path_srv.join();
+    assert!(path_live.status.success());
+    let path_doc: Value = serde_json::from_slice(&path_live.stdout)?;
+    assert_eq!(path_doc["ok"], true);
+    assert_eq!(path_doc["winner_family"], "ipv4");
+    Ok(())
+}
+
+#[test]
+fn mcp_probe_stdio_and_http_contracts() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let home = tempfile::tempdir()?;
+    let mcp_self = run(
+        home.path(),
+        &[
+            "--json",
+            "mcp-probe",
+            "--stdio",
+            env!("CARGO_BIN_EXE_wirepulse"),
+            "--arg",
+            "--offline",
+            "--arg",
+            "mcp",
+            "--allow-exec",
+        ],
+    )?;
+    assert!(
+        mcp_self.status.success(),
+        "mcp-probe --stdio failed: {}",
+        String::from_utf8_lossy(&mcp_self.stderr)
+    );
+    let mcp_self_doc: Value = serde_json::from_slice(&mcp_self.stdout)?;
+    assert_eq!(mcp_self_doc["ok"], true);
+    assert_eq!(mcp_self_doc["tool_count"], 23);
+    assert_eq!(mcp_self_doc["dirty_stdout_bytes"], 0);
+    assert!(mcp_self_doc["estimated_token_tax"].as_u64().unwrap_or(0) > 100);
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let srv = std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("\"initialize\"") {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"loopback-mcp"}}}"#
+                } else if req.contains("notifications/initialized") {
+                    ""
+                } else if req.contains("\"ping\"") {
+                    r#"{"jsonrpc":"2.0","id":2,"result":{}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"demo_tool","inputSchema":{"type":"object"}}]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-loopback\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let mcp_http_out = run(
+        home.path(),
+        &[
+            "--allow-local",
+            "--allow-insecure-http",
+            "--json",
+            "mcp-probe",
+            "--url",
+            &format!("http://{addr}/mcp"),
+        ],
+    )?;
+    let _ = srv.join();
+    assert!(mcp_http_out.status.success());
+    let mcp_http_doc: Value = serde_json::from_slice(&mcp_http_out.stdout)?;
+    assert_eq!(mcp_http_doc["ok"], true);
+    assert_eq!(mcp_http_doc["session_id_present"], true);
+    assert_eq!(mcp_http_doc["tool_count"], 1);
+    Ok(())
+}
+
+#[test]
+fn models_estimate_playbook_and_mcp_tools() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir()?;
+    let cache_dir = home.path().join(".wirepulse");
+    std::fs::create_dir_all(&cache_dir)?;
+    let seeded_catalog = serde_json::json!({
+        "anthropic": {
+            "id": "anthropic",
+            "models": {
+                "claude-sonnet-4": {
+                    "id": "claude-sonnet-4",
+                    "name": "Claude Sonnet 4",
+                    "tool_call": true,
+                    "limit": { "context": 1_000_000, "output": 64_000 },
+                    "cost": {
+                        "input": 3.0,
+                        "output": 15.0,
+                        "cache_read": 0.3,
+                        "tiers": [{ "inputTokensAbove": 200_000, "input": 6.0, "output": 22.5 }]
+                    }
+                }
+            }
+        },
+        "openai": {
+            "id": "openai",
+            "models": {
+                "gpt-4.1-mini": {
+                    "id": "gpt-4.1-mini",
+                    "name": "GPT-4.1 mini",
+                    "tool_call": true,
+                    "limit": { "context": 1_000_000, "output": 32_768 },
+                    "cost": { "input": 0.4, "output": 1.6, "cache_read": 0.1 }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        cache_dir.join("models-cache.json"),
+        serde_json::to_vec(&seeded_catalog)?,
+    )?;
+
+    let est_out = run(
+        home.path(),
+        &[
+            "--offline",
+            "--json",
+            "models",
+            "estimate",
+            "--model",
+            "claude-sonnet-4",
+            "--input-tokens",
+            "250000",
+            "--output-tokens",
+            "10000",
+            "--agents",
+            "2",
+            "--turns",
+            "5",
+        ],
+    )?;
+    assert!(est_out.status.success());
+    let est_doc: Value = serde_json::from_slice(&est_out.stdout)?;
+    assert_eq!(est_doc["network_requests"], 0);
+    assert_eq!(est_doc["estimate"]["tiered_pricing_applied"], true);
+    assert_eq!(
+        est_doc["cheaper_alternatives"][0]["model_id"],
+        "gpt-4.1-mini"
+    );
+
+    let pb_path = home.path().join(".wirepulse.toml");
+    std::fs::write(
+        &pb_path,
+        "[playbook]\nname = \"offline-gate\"\n\n[[checks]]\nid = \"pill\"\nkind = \"statusline\"\n",
+    )?;
+    let junit_path = home.path().join("results.xml");
+    let pb_denied = run(
+        home.path(),
+        &[
+            "--offline",
+            "--no-save",
+            "playbook",
+            "--file",
+            &pb_path.display().to_string(),
+            "--playbook-format",
+            "junit",
+            "--output",
+            &junit_path.display().to_string(),
+        ],
+    )?;
+    assert_eq!(pb_denied.status.code(), Some(3));
+    assert!(!junit_path.exists());
+
+    let pb_junit = run(
+        home.path(),
+        &[
+            "--offline",
+            "playbook",
+            "--file",
+            &pb_path.display().to_string(),
+            "--playbook-format",
+            "junit",
+            "--output",
+            &junit_path.display().to_string(),
+        ],
+    )?;
+    assert!(pb_junit.status.success());
+    assert!(
+        std::fs::read_to_string(&junit_path)?
+            .contains("<testsuites name=\"offline-gate\" tests=\"1\" failures=\"0\"")
+    );
+
+    let pb_sarif = run(
+        home.path(),
+        &[
+            "--offline",
+            "playbook",
+            "--file",
+            &pb_path.display().to_string(),
+            "--playbook-format",
+            "sarif",
+        ],
+    )?;
+    assert!(pb_sarif.status.success());
+    let sarif_doc: Value = serde_json::from_slice(&pb_sarif.stdout)?;
+    assert_eq!(sarif_doc["version"], "2.1.0");
+    assert_eq!(
+        sarif_doc["runs"][0]["results"][0]["ruleId"],
+        "wirepulse/statusline"
+    );
+
+    let mcp_input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"models_estimate\",\"arguments\":{\"model\":\"claude-sonnet-4\",\"input_tokens\":100000,\"output_tokens\":2000}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"playbook_validate\",\"arguments\":{\"content\":\"[playbook]\\nname = \\\"mcp-check\\\"\\n[[checks]]\\nid = \\\"c1\\\"\\nkind = \\\"statusline\\\"\\n\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ws_probe\",\"arguments\":{\"target\":\"wss://api.openai.com/v1/realtime\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"path_probe\",\"arguments\":{\"target\":\"https://api.openai.com\",\"dry_run\":true}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mcp_probe\",\"arguments\":{\"url\":\"https://api.openai.com/mcp\",\"dry_run\":true}}}\n"
+    );
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_wirepulse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--offline", "--privacy", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = mcp.stdin.take() {
+        stdin.write_all(mcp_input.as_bytes())?;
+    }
+    let mcp_out = mcp.wait_with_output()?;
+    assert!(mcp_out.status.success());
+    let replies: Vec<Value> = String::from_utf8(mcp_out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(replies[3]["result"]["isError"], false);
+    assert_eq!(replies[4]["result"]["isError"], false);
     Ok(())
 }

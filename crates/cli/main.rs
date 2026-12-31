@@ -2,15 +2,19 @@
 mod accounts_cmd;
 mod card;
 mod catalog;
+mod diag_options;
 mod diff_cmd;
+mod estimate_cmd;
 mod harness;
 mod history;
 mod mcp;
 mod mcp_diag;
+mod mcp_probe_cmd;
 mod models_cmd;
 mod net_diag_cmd;
 mod options;
 mod peer_cmd;
+mod playbook;
 mod probe;
 mod prometheus;
 mod quality;
@@ -711,6 +715,26 @@ async fn dispatch_diagnostics_without_prefs(
         Action::Diff(diff_cmd) => {
             let settings = Settings::load_without_prefs(args)?;
             Ok(Some(diff_cmd::run(args, &settings, diff_cmd)?))
+        }
+        Action::Ws(ws_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(mcp_probe_cmd::run_ws(args, &settings, ws_cmd).await?))
+        }
+        Action::Path(path_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                mcp_probe_cmd::run_path(args, &settings, path_cmd).await?,
+            ))
+        }
+        Action::McpProbe(mp_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(
+                mcp_probe_cmd::run_mcp_probe(args, &settings, mp_cmd).await?,
+            ))
+        }
+        Action::Playbook(pb_cmd) => {
+            let settings = Settings::load_without_prefs(args)?;
+            Ok(Some(playbook::run(args, &settings, pb_cmd).await?))
         }
         _ => Ok(None),
     }

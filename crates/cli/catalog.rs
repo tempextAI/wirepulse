@@ -243,6 +243,24 @@ impl ModelCatalog {
         catalog
     }
 
+    /// Return every deduplicated catalog entry without truncation (used by offline
+    /// model lookup and swarm cost estimation).
+    pub fn all_entries(&self) -> Vec<ModelCatalogEntry> {
+        let mut seen = BTreeSet::new();
+        let mut all = Vec::with_capacity(self.by_provider.len());
+        for ((provider, _), spec) in &self.by_provider {
+            let dedup_key = (provider.as_str(), spec.id.to_ascii_lowercase());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            all.push(ModelCatalogEntry {
+                provider: provider.clone(),
+                spec: spec.clone(),
+            });
+        }
+        all
+    }
+
     /// Return filtered catalog entries ordered newest-first, deduplicating
     /// canonical aliases under the same provider.
     pub fn list_entries(&self, filter: &ModelFilter) -> (usize, Vec<ModelCatalogEntry>) {

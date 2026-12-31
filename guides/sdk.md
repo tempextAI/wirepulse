@@ -6,8 +6,8 @@ Embed `wirepulse-core` in Rust applications, CI runners, and AI agent harnesses 
 
 | Crate | Purpose | Unsafe code | Binary deps |
 | --- | --- | --- | --- |
-| `wirepulse-core` | Single-use grants (`Grant`, `PeerMeasureGrant`, `ProbeGrant`, `SseGrant`, `RouteLatencyGrant`, `CatalogRefreshGrant`), `PeerListener`, `W3cTraceparent`, `TransferDirection`, `compute_responsiveness` (`BufferbloatGrade` / `ResponsivenessRating`), routes, `ModelFilter`, `summarize_verification`, and shared types | Forbidden | None |
-| `wirepulse-engine` | Bounded HTTP transfers (`1–8` streams), foreground LAN peer server, SSE cadence probe, W3C traceparent validation, single-resolve SSRF probing, OS-native TLS root loading, hop tracing, transport QoS, and `models.dev` download | Forbidden | None |
+| `wirepulse-core` | Single-use grants (`Grant`, `PeerMeasureGrant`, `ProbeGrant`, `SseGrant`, `RouteLatencyGrant`, `CatalogRefreshGrant`, `TlsAuditGrant`, `ProtoProbeGrant`, `LocalProbeGrant`, `WsProbeGrant`, `PathProbeGrant`, `McpHttpProbeGrant`), `PeerListener`, `W3cTraceparent`, `TransferDirection`, `compute_responsiveness` (`BufferbloatGrade` / `ResponsivenessRating`), routes, `ModelFilter`, `summarize_verification`, and shared types | Forbidden | None |
+| `wirepulse-engine` | Bounded HTTP transfers (`1–8` streams), foreground LAN peer server (including `/__ws`), SSE cadence probe, RFC 6455 WebSocket probe, Happy-Eyeballs + DoH path probe, Streamable HTTP MCP probe, TLS/HTTP2/QUIC/local-inference probes, W3C traceparent validation, single-resolve SSRF probing, OS-native TLS root loading, hop tracing, transport QoS, and `models.dev` download | Forbidden | None |
 | `wirepulse-dashboard` | OpenTUI terminal layout, 8 WCAG AA themes, braille plots, and keyboard navigation | Forbidden | Via `opentui-term-sys` |
 | `opentui-term-sys` | Safe wrapper around the optional versioned `opentui-term-abi` C static library | Isolated FFI only | Optional prebuilt staticlib |
 
@@ -15,7 +15,7 @@ All crates in the workspace are licensed under `Apache-2.0` (`MSRV 1.89`, Rust `
 
 ```toml
 [dependencies]
-wirepulse-core = "1.6"
+wirepulse-core = "1.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 ```
 

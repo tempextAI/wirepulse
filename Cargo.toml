@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.7.0"
+version = "1.8.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -40,15 +40,15 @@ tokio = { version = "1", features = [
   "sync",
   "net",
 ] }
-wirepulse-core = { version = "1.7.0", path = "crates/core" }
-wirepulse-engine = { version = "1.7.0", path = "crates/engine" }
-wirepulse-dashboard = { version = "1.7.0", path = "crates/dashboard" }
-opentui-term-sys = { version = "1.7.0", path = "crates/opentui-term-sys" }
+wirepulse-core = { version = "1.8.0", path = "crates/core" }
+wirepulse-engine = { version = "1.8.0", path = "crates/engine" }
+wirepulse-dashboard = { version = "1.8.0", path = "crates/dashboard" }
+opentui-term-sys = { version = "1.8.0", path = "crates/opentui-term-sys" }
 tempfile = "3"
 
 [package]
 name = "wirepulse"
-description = "WirePulse — terminal speed tests, TLS/HTTP2/QUIC diagnostics, local inference radar, AI model verification, and stdio MCP server"
+description = "WirePulse — terminal speed tests, TLS/HTTP2/QUIC/WS/path diagnostics, MCP probe, playbooks, local inference radar, AI model verification, and stdio MCP server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

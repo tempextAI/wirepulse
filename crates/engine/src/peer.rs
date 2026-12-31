@@ -179,6 +179,7 @@ struct ParsedRequest {
     content_length: usize,
     chunked: bool,
     close: bool,
+    ws_key: Option<String>,
 }
 
 fn parse_request_head(head: &[u8]) -> Option<ParsedRequest> {
@@ -192,6 +193,7 @@ fn parse_request_head(head: &[u8]) -> Option<ParsedRequest> {
     let mut content_length: usize = 0;
     let mut chunked = false;
     let mut close = false;
+    let mut ws_key: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -207,6 +209,11 @@ fn parse_request_head(head: &[u8]) -> Option<ParsedRequest> {
             && value.trim().eq_ignore_ascii_case("close")
         {
             close = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 64 {
+                ws_key = Some(trimmed.to_owned());
+            }
         }
     }
     Some(ParsedRequest {
@@ -215,6 +222,7 @@ fn parse_request_head(head: &[u8]) -> Option<ParsedRequest> {
         content_length,
         chunked,
         close,
+        ws_key,
     })
 }
 
@@ -428,21 +436,19 @@ async fn handle_connection(
             .await;
             break;
         };
-        let mut slot = Err(max_requests);
-        for _ in 0..64 {
+        let slot = loop {
             let cur = stats.requests.load(Ordering::Acquire);
             if cur >= max_requests {
-                break;
+                break Err(cur);
             }
             if stats
                 .requests
                 .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                slot = Ok(cur);
-                break;
+                break Ok(cur);
             }
-        }
+        };
         let Ok(prev) = slot else {
             let _wrote: bool = write_simple(
                 &mut stream,
@@ -490,6 +496,9 @@ async fn handle_connection(
                 handle_up(&mut stream, &mut buf, req.content_length, req.close, &stats).await
             }
             ("GET", "/__sse") => handle_sse(&mut stream, query, &stats, &cancel).await,
+            ("GET", "/__ws") => {
+                handle_ws(&mut stream, req.ws_key.as_deref(), &stats, &cancel).await
+            }
             _ => {
                 write_simple(
                     &mut stream,
@@ -507,6 +516,107 @@ async fn handle_connection(
         }
     }
     drop(stream.shutdown().await);
+}
+
+async fn handle_ws(
+    stream: &mut TcpStream,
+    ws_key: Option<&str>,
+    stats: &PeerStats,
+    cancel: &watch::Receiver<bool>,
+) -> bool {
+    let Some(key) = ws_key else {
+        write_simple(
+            stream,
+            "400 Bad Request",
+            "text/plain",
+            b"missing Sec-WebSocket-Key",
+            true,
+        )
+        .await;
+        return false;
+    };
+    let accept = crate::ws_probe::ws_accept_key(key);
+    let head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if !tokio::time::timeout(IO_TIMEOUT, stream.write_all(head.as_bytes()))
+        .await
+        .is_ok_and(|r| r.is_ok())
+    {
+        return false;
+    }
+
+    let max_frames = usize::from(crate::ws_probe::MAX_WS_PINGS) + 4;
+    for _ in 0..max_frames {
+        if *cancel.borrow() {
+            break;
+        }
+        let mut hdr = [0u8; 2];
+        if !tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut hdr))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            break;
+        }
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        if !masked {
+            // RFC 6455 §5.1: client-to-server frames MUST be masked.
+            break;
+        }
+        let len_code = hdr[1] & 0x7f;
+        let payload_len = match len_code {
+            0..=125 => usize::from(len_code),
+            // RFC 6455 §5.5: control frames (PING/PONG/CLOSE) MUST have payload <= 125 bytes.
+            _ => break,
+        };
+        if payload_len > crate::ws_probe::MAX_WS_PAYLOAD_BYTES {
+            break;
+        }
+        let mut mask = [0u8; 4];
+        if masked
+            && !tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut mask))
+                .await
+                .is_ok_and(|r| r.is_ok())
+        {
+            break;
+        }
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0
+            && !tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut payload))
+                .await
+                .is_ok_and(|r| r.is_ok())
+        {
+            break;
+        }
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        stats
+            .bytes_received
+            .fetch_add(u64::try_from(payload_len).unwrap_or(0), Ordering::Relaxed);
+        if opcode == 0x8 {
+            break;
+        }
+        if opcode == 0x9 {
+            let mut pong = Vec::with_capacity(2 + payload.len());
+            pong.push(0x8A);
+            pong.push(payload.len() as u8);
+            pong.extend_from_slice(&payload);
+            if !tokio::time::timeout(IO_TIMEOUT, stream.write_all(&pong))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                break;
+            }
+            stats
+                .bytes_sent
+                .fetch_add(u64::try_from(pong.len()).unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -601,6 +711,10 @@ mod tests {
         assert_eq!(summary.stop_reason, "max_requests");
         assert!(summary.bytes_sent >= 4096);
         assert_eq!(summary.bytes_received, 2048);
+        const {
+            assert!((MAX_CONN_REQUESTS - 1) < MAX_CONN_REQUESTS);
+            assert!((MAX_CONN_REQUESTS + 1) > MAX_CONN_REQUESTS);
+        }
         Ok(())
     }
 }

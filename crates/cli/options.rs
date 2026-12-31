@@ -1,3 +1,8 @@
+pub use crate::diag_options::{
+    CardCommand, CardFormat, DiffCommand, LocalProbeCommand, McpProbeCommand, PathCommand,
+    PlaybookCommand, PlaybookFormat, ProtoCommand, StatuslineCommand, StatuslineStyle, TlsCommand,
+    WsCommand,
+};
 use crate::{Result, history::History, sla::Thresholds};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -358,6 +363,37 @@ pub struct ModelsVerifyArgs {
     pub filter: ModelFilterArgs,
 }
 
+#[derive(Args)]
+pub struct ModelsEstimateArgs {
+    /// Model ID or display-name substring from the local catalogue.
+    #[arg(long, value_name = "MODEL")]
+    pub model: String,
+    /// Optional provider ID filter (`anthropic`, `openai`, `google`, etc.).
+    #[arg(long, value_name = "PROVIDER")]
+    pub provider: Option<String>,
+    /// Input tokens per turn.
+    #[arg(long, default_value_t = 50_000, value_name = "TOKENS")]
+    pub input_tokens: u64,
+    /// Output tokens per turn.
+    #[arg(long, default_value_t = 4_000, value_name = "TOKENS")]
+    pub output_tokens: u64,
+    /// Cached-input read tokens per turn.
+    #[arg(long, default_value_t = 0, value_name = "TOKENS")]
+    pub cache_read_tokens: u64,
+    /// Prompt-cache write tokens per turn.
+    #[arg(long, default_value_t = 0, value_name = "TOKENS")]
+    pub cache_write_tokens: u64,
+    /// Parallel agent count (1–1000, default 1).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub agents: u32,
+    /// Turns per agent (1–1000, default 1).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub turns: u32,
+    /// Maximum cheaper capability-matching alternatives to display (0–20, default 3).
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(0..=20))]
+    pub alternatives: u8,
+}
+
 #[derive(Subcommand)]
 pub enum ModelsAction {
     /// List and filter current models from local non-secret catalogues (offline).
@@ -366,6 +402,8 @@ pub enum ModelsAction {
     Refresh,
     /// Verify endpoint transport QoS alongside current model metadata.
     Verify(Box<ModelsVerifyArgs>),
+    /// Estimate multi-agent, multi-turn USD cost offline using local tiered pricing metadata.
+    Estimate(Box<ModelsEstimateArgs>),
 }
 
 #[derive(Args)]
@@ -505,81 +543,6 @@ pub enum RouteAction {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
-pub enum StatuslineStyle {
-    #[default]
-    Text,
-    Ansi,
-    Json,
-}
-
-#[derive(Args)]
-pub struct StatuslineCommand {
-    /// Output style (`text`, `ansi`, or `json`).
-    #[arg(long, default_value = "text", value_enum)]
-    pub style: StatuslineStyle,
-}
-
-#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
-pub enum CardFormat {
-    #[default]
-    Markdown,
-    Svg,
-    Ansi,
-    Json,
-}
-
-#[derive(Args)]
-pub struct CardCommand {
-    /// Card format (`markdown`, `svg`, `ansi`, or `json`).
-    #[arg(long = "card-format", default_value = "markdown", value_enum)]
-    pub card_format: CardFormat,
-    /// Optional saved JSON run input file or `-` for stdin (defaults to latest SQLite run).
-    #[arg(long, value_name = "PATH|-")]
-    pub input: Option<PathBuf>,
-    /// Optional output file path (denied under --no-save; symlink-refused).
-    #[arg(long, short = 'o', value_name = "PATH")]
-    pub output: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub struct DiffCommand {
-    /// Baseline run ID in SQLite or JSON file path (omit both --left and --right to diff latest two runs).
-    #[arg(long, value_name = "ID_OR_PATH")]
-    pub left: Option<String>,
-    /// Candidate run ID in SQLite or JSON file path.
-    #[arg(long, value_name = "ID_OR_PATH")]
-    pub right: Option<String>,
-}
-
-#[derive(Args)]
-pub struct TlsCommand {
-    /// Target HTTPS host or URL.
-    pub target: String,
-    /// Run a second pinned TLS handshake to test session resumption and speedup.
-    #[arg(long)]
-    pub resumption: bool,
-}
-
-#[derive(Args)]
-pub struct ProtoCommand {
-    /// Target HTTPS host or URL.
-    pub target: String,
-    /// Send a stateless RFC 9000 greased-version 1200-byte QUIC UDP datagram to test UDP/443 reachability.
-    #[arg(long)]
-    pub quic_udp: bool,
-}
-
-#[derive(Args)]
-pub struct LocalProbeCommand {
-    /// Explicit local or LAN inference host URL (repeatable; defaults to 127.0.0.1:11434, :8080, :8000).
-    #[arg(long = "host", value_name = "URL", action = ArgAction::Append)]
-    pub hosts: Vec<String>,
-    /// Permit non-loopback LAN or Tailscale hosts (metadata and link-local ranges stay blocked).
-    #[arg(long)]
-    pub allow_lan: bool,
-}
-
 #[derive(Subcommand)]
 pub enum Action {
     /// Run a speed test. Also available as --cli.
@@ -592,6 +555,14 @@ pub enum Action {
     Proto(Box<ProtoCommand>),
     /// Discover zero-credential local/LAN Ollama, MLX, oMLX, and llama.cpp models and VRAM residency.
     LocalProbe(Box<LocalProbeCommand>),
+    /// Probe RFC 6455 WebSocket upgrade transparency and masked PING/PONG jitter.
+    Ws(Box<WsCommand>),
+    /// Run a Happy-Eyeballs IPv4/IPv6 race and opt-in DoH Anycast drift comparison.
+    Path(Box<PathCommand>),
+    /// Measure Streamable HTTP or opt-in stdio MCP handshake latency, dirty stdout, and tool schema token tax.
+    McpProbe(Box<McpProbeCommand>),
+    /// Run a declarative `.wirepulse.toml` / JSON diagnostic playbook and emit JUnit XML or SARIF 2.1.0.
+    Playbook(Box<PlaybookCommand>),
     /// Emit a fast zero-packet statusline micro-pill for Starship, tmux, Zellij, or terminal prompts.
     Statusline(Box<StatuslineCommand>),
     /// Generate an offline WCAG AA Markdown, SVG, or ANSI proof card from a run.

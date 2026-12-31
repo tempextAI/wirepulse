@@ -1,7 +1,7 @@
 # Checksum-verifying PowerShell installer for WirePulse on Windows.
-# Usage: pwsh -File packaging/install.ps1 [-Version 1.7.0] [-InstallDir "$env:LOCALAPPDATA\WirePulse\bin"]
+# Usage: pwsh -File packaging/install.ps1 [-Version 1.8.0] [-InstallDir "$env:LOCALAPPDATA\WirePulse\bin"]
 param(
-    [string]$Version = "1.7.0",
+    [string]$Version = "1.8.0",
     [string]$Repo = "tempextAI/wirepulse",
     [string]$InstallDir = "$env:LOCALAPPDATA\WirePulse\bin"
 )

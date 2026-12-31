@@ -1134,7 +1134,7 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .ok_or("tools array missing")?;
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 23);
         for expected in [
             "sse_probe",
             "accounts_list",
@@ -1143,9 +1143,14 @@ mod tests {
             "speed_statusline",
             "speed_card",
             "speed_diff",
+            "models_estimate",
+            "playbook_validate",
             "tls_audit",
             "proto_probe",
             "local_probe",
+            "ws_probe",
+            "path_probe",
+            "mcp_probe",
         ] {
             assert!(
                 tools

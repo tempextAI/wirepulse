@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Install WirePulse
         run: |
-          curl -fsSL https://raw.githubusercontent.com/tempextAI/wirepulse/v1.7.0/packaging/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/tempextAI/wirepulse/v1.8.0/packaging/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Run privacy-redacted speed test and write proof card

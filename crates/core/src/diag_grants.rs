@@ -1,12 +1,13 @@
-//! Single-use capability grants for deep TLS audits, HTTP/2 +
+//! Single-use capability grants for deep TLS/PQ audits, HTTP/2 +
 //! stateless QUIC UDP/443 protocol probes, and zero-credential local inference
 //! fleet discovery.
 
 use std::time::{Duration, Instant};
 use wirepulse_engine::{
-    IpFamily, LocalProbeOptions, LocalProbeReport, MAX_LOCAL_HOSTS, ProbePolicy, ProbeTarget,
-    ProtoProbeOptions, ProtoProbeReport, TlsAuditOptions, TlsAuditReport, TransportConfig,
-    validate_local_host_url,
+    IpFamily, LocalProbeOptions, LocalProbeReport, MAX_LOCAL_HOSTS, MAX_WS_PAYLOAD_BYTES,
+    MAX_WS_PINGS, McpHttpProbeOptions, McpProbeReport, PathProbeOptions, PathProbeReport,
+    ProbePolicy, ProbeTarget, ProtoProbeOptions, ProtoProbeReport, TlsAuditOptions, TlsAuditReport,
+    TransportConfig, WsProbeOptions, WsProbeReport, validate_local_host_url,
 };
 
 /// Maximum duration allowed for a single-use TLS audit, protocol probe, or local fleet scan.
@@ -212,6 +213,215 @@ impl LocalProbeGrant {
         {
             Ok(res) => res,
             Err(_elapsed) => Err("Local probe deadline expired".into()),
+        }
+    }
+}
+
+/// Single-use authorization for one bounded RFC 6455 WebSocket upgrade and
+/// `PING`/`PONG` jitter probe.
+pub struct WsProbeGrant {
+    target: ProbeTarget,
+    ip_family: IpFamily,
+    policy: ProbePolicy,
+    transport: TransportConfig,
+    pings: u8,
+    payload_bytes: usize,
+    privacy: bool,
+    deadline: Instant,
+}
+
+impl WsProbeGrant {
+    pub fn new(
+        target: ProbeTarget,
+        ip_family: IpFamily,
+        policy: ProbePolicy,
+        pings: u8,
+        payload_bytes: usize,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_WS_PINGS).contains(&pings) {
+            return Err(format!("WebSocket ping count must be 1..={MAX_WS_PINGS}"));
+        }
+        if payload_bytes > MAX_WS_PAYLOAD_BYTES {
+            return Err(format!(
+                "WebSocket payload exceeds {MAX_WS_PAYLOAD_BYTES} bytes"
+            ));
+        }
+        if duration.is_zero() || duration > MAX_DIAG_GRANT_DURATION {
+            return Err("WebSocket probe grant outside the 1–30000 ms window".into());
+        }
+        Ok(Self {
+            target,
+            ip_family,
+            policy,
+            transport: TransportConfig::default(),
+            pings,
+            payload_bytes,
+            privacy: false,
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_privacy(mut self, privacy: bool) -> Self {
+        self.privacy = privacy;
+        self
+    }
+
+    pub async fn run(self) -> Result<WsProbeReport, String> {
+        if self.deadline <= Instant::now() {
+            return Err("WebSocket probe grant expired".into());
+        }
+        let opts = WsProbeOptions {
+            ip_family: self.ip_family,
+            policy: self.policy,
+            transport: self.transport,
+            pings: self.pings,
+            payload_bytes: self.payload_bytes,
+            privacy: self.privacy,
+        };
+        match tokio::time::timeout_at(
+            self.deadline.into(),
+            wirepulse_engine::probe_ws(&self.target, &opts),
+        )
+        .await
+        {
+            Ok(report) => Ok(report),
+            Err(_elapsed) => Err("WebSocket probe deadline expired".into()),
+        }
+    }
+}
+
+/// Single-use authorization for one Happy-Eyeballs IPv4/IPv6 race and optional
+/// DoH Anycast drift comparison.
+pub struct PathProbeGrant {
+    target: ProbeTarget,
+    policy: ProbePolicy,
+    transport: TransportConfig,
+    doh_url: Option<String>,
+    privacy: bool,
+    deadline: Instant,
+}
+
+impl PathProbeGrant {
+    pub fn new(
+        target: ProbeTarget,
+        policy: ProbePolicy,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        if duration.is_zero() || duration > MAX_DIAG_GRANT_DURATION {
+            return Err("Path probe grant outside the 1–30000 ms window".into());
+        }
+        Ok(Self {
+            target,
+            policy,
+            transport: TransportConfig::default(),
+            doh_url: None,
+            privacy: false,
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_doh_url(mut self, doh_url: Option<String>) -> Self {
+        self.doh_url = doh_url;
+        self
+    }
+
+    pub fn with_privacy(mut self, privacy: bool) -> Self {
+        self.privacy = privacy;
+        self
+    }
+
+    pub async fn run(self) -> Result<PathProbeReport, String> {
+        if self.deadline <= Instant::now() {
+            return Err("Path probe grant expired".into());
+        }
+        let opts = PathProbeOptions {
+            policy: self.policy,
+            transport: self.transport,
+            doh_url: self.doh_url,
+            privacy: self.privacy,
+        };
+        match tokio::time::timeout_at(
+            self.deadline.into(),
+            wirepulse_engine::probe_path(&self.target, &opts),
+        )
+        .await
+        {
+            Ok(report) => Ok(report),
+            Err(_elapsed) => Err("Path probe deadline expired".into()),
+        }
+    }
+}
+
+/// Single-use authorization for one bounded zero-credential Streamable HTTP MCP
+/// transport and schema-tax probe.
+pub struct McpHttpProbeGrant {
+    target: ProbeTarget,
+    ip_family: IpFamily,
+    policy: ProbePolicy,
+    transport: TransportConfig,
+    privacy: bool,
+    deadline: Instant,
+}
+
+impl McpHttpProbeGrant {
+    pub fn new(
+        target: ProbeTarget,
+        ip_family: IpFamily,
+        policy: ProbePolicy,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        if duration.is_zero() || duration > MAX_DIAG_GRANT_DURATION {
+            return Err("MCP HTTP probe grant outside the 1–30000 ms window".into());
+        }
+        Ok(Self {
+            target,
+            ip_family,
+            policy,
+            transport: TransportConfig::default(),
+            privacy: false,
+            deadline: Instant::now() + duration,
+        })
+    }
+
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_privacy(mut self, privacy: bool) -> Self {
+        self.privacy = privacy;
+        self
+    }
+
+    pub async fn run(self) -> Result<McpProbeReport, String> {
+        if self.deadline <= Instant::now() {
+            return Err("MCP HTTP probe grant expired".into());
+        }
+        let opts = McpHttpProbeOptions {
+            ip_family: self.ip_family,
+            policy: self.policy,
+            transport: self.transport,
+            privacy: self.privacy,
+        };
+        match tokio::time::timeout_at(
+            self.deadline.into(),
+            wirepulse_engine::probe_mcp_http(&self.target, &opts),
+        )
+        .await
+        {
+            Ok(report) => Ok(report),
+            Err(_elapsed) => Err("MCP HTTP probe deadline expired".into()),
         }
     }
 }
