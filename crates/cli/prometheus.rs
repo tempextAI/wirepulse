@@ -570,7 +570,7 @@ pub fn write_quotas(out: &mut impl Write, quotas: &[QuotaSnapshot], private: boo
 }
 
 /// Emit Prometheus gauges for zero-credential local/LAN inference fleet discovery.
-pub fn write_local_probe(
+pub(crate) fn write_local_probe(
     out: &mut impl Write,
     report: &wirepulse_core::LocalProbeReport,
 ) -> Result<()> {

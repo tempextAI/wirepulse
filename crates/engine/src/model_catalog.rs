@@ -140,4 +140,14 @@ mod tests {
         assert!(matches!(get(&url, 8).await, Err(Error::Http(503))));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn fetch_model_catalog_fails_closed_before_network_on_invalid_transport() {
+        let bad = TransportConfig {
+            proxy: crate::transport::ProxyMode::Explicit("://not-a-valid-proxy".into()),
+            ..TransportConfig::default()
+        };
+        let err = fetch_model_catalog(&bad, IpFamily::Auto).await;
+        assert!(err.is_err());
+    }
 }

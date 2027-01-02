@@ -572,3 +572,152 @@ async fn endpoints_overlay_stays_zero_traffic_on_open_cycles_sets_and_respects_o
     assert_eq!(row405_expired.status, "Expired · Edge 405");
     Ok(())
 }
+
+#[test]
+fn waterfall_overlay_opens_offline_scrolls_switches_to_providers_and_closes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.db");
+    let args = Options::try_parse_from([
+        "wirepulse",
+        "--offline",
+        "--no-save",
+        "--db",
+        path.to_str().ok_or("path")?,
+    ])?;
+
+    let mut app = App::open(Settings::load(&args)?)?;
+
+    // Empty-preview fallback before any probe: zero network transfer, preview rows have no timings.
+    app.input(Key::Waterfall)?;
+    assert!(app.active.is_none());
+    assert!(app.active_probe.is_none());
+    let preview_wf = app
+        .view
+        .waterfall
+        .as_ref()
+        .ok_or("missing preview waterfall")?;
+    assert!(!preview_wf.rows.is_empty());
+    assert!(preview_wf.rows.iter().all(|row| row.total_ms.is_none()));
+    app.input(Key::Escape)?;
+    assert!(app.view.waterfall.is_none());
+
+    // Build rows through App::outcome_to_row so phase capture is verified end-to-end.
+    let make_outcome = |label: &str, host: &str, phases: (f64, f64, f64, f64)| ProbeOutcome {
+        label: label.into(),
+        target: format!("https://{host}/v1/models"),
+        host: host.into(),
+        transport_ok: true,
+        http_status: Some(200),
+        status_class: Some(wirepulse_core::StatusClass::from_status(200)),
+        resolved_ip: Some("203.0.113.10".into()),
+        ip_family: Some("ipv4".into()),
+        http_version: Some("HTTP/2".into()),
+        dns_ms: Some(phases.0),
+        tcp_ms: Some(phases.1),
+        tls_ms: Some(phases.2),
+        http_header_ms: Some(phases.3),
+        cold_ms: Some(phases.0 + phases.1 + phases.2 + phases.3),
+        warm_median_ms: Some(phases.3),
+        median_ms: Some(phases.3),
+        p95_ms: Some(phases.3 + 5.0),
+        p99_ms: Some(phases.3 + 8.0),
+        jitter_ms: Some(1.5),
+        samples: 3,
+        samples_total: 3,
+        loss_pct: 0.0,
+        reconnects: 0,
+        qos: wirepulse_core::compute_transport_qos(&wirepulse_core::QosInput {
+            transport_ok: true,
+            rtt_ms: Some(phases.3),
+            p95_ms: Some(phases.3 + 5.0),
+            jitter_ms: Some(1.5),
+            handshake_ms: Some(phases.1 + phases.2),
+            loss_pct: 0.0,
+            reconnects: 0,
+        }),
+        hops: None,
+        active: Some(true),
+        auth_note: None,
+        models: vec!["gpt-5".into()],
+        model_specs: Vec::new(),
+        error_class: None,
+        error: None,
+    };
+
+    let openai = App::outcome_to_row(&make_outcome(
+        "OpenAI",
+        "api.openai.com",
+        (11.0, 22.0, 33.0, 44.0),
+    ));
+    let anthropic = App::outcome_to_row(&make_outcome(
+        "Anthropic",
+        "api.anthropic.com",
+        (14.0, 25.0, 36.0, 50.0),
+    ));
+    let gemini = App::outcome_to_row(&make_outcome(
+        "Google Gemini",
+        "generativelanguage.googleapis.com",
+        (9.0, 18.0, 24.0, 31.0),
+    ));
+    assert_eq!(
+        (openai.dns_ms, openai.tcp_ms, openai.tls_ms, openai.ttfb_ms),
+        (Some(11.0), Some(22.0), Some(33.0), Some(44.0))
+    );
+    app.last_probe_rows = vec![openai, anthropic, gemini];
+
+    // Press F: opens Waterfall offline with zero active probe or speed run.
+    app.input(Key::Waterfall)?;
+    assert!(app.active.is_none());
+    assert!(app.active_probe.is_none());
+    let wf = app
+        .view
+        .waterfall
+        .as_ref()
+        .ok_or("missing waterfall overlay")?;
+    assert_eq!(wf.rows.len(), 3);
+    assert_eq!(wf.cursor, 0);
+    assert_eq!(wf.rows[0].dns_ms, Some(11.0));
+    assert_eq!(wf.rows[0].tcp_ms, Some(22.0));
+    assert_eq!(wf.rows[0].tls_ms, Some(33.0));
+    assert_eq!(wf.rows[0].ttfb_ms, Some(44.0));
+    assert_eq!(wf.rows[0].total_ms, Some(110.0));
+
+    // Scroll with Down, Up, End, Home, PageDown, PageUp.
+    app.input(Key::Down)?;
+    assert_eq!(app.view.waterfall.as_ref().map(|w| w.cursor), Some(1));
+    app.input(Key::Up)?;
+    assert_eq!(app.view.waterfall.as_ref().map(|w| w.cursor), Some(0));
+    app.input(Key::End)?;
+    assert_eq!(app.view.waterfall.as_ref().map(|w| w.cursor), Some(2));
+    app.input(Key::Home)?;
+    assert_eq!(app.view.waterfall.as_ref().map(|w| w.cursor), Some(0));
+    app.input(Key::PageDown)?;
+    assert_eq!(app.view.waterfall.as_ref().map(|w| w.cursor), Some(2));
+    app.input(Key::PageUp)?;
+    assert_eq!(app.view.waterfall.as_ref().map(|w| w.cursor), Some(0));
+
+    // Run is blocked while Waterfall is open (zero network transfer).
+    app.input(Key::Run)?;
+    assert!(app.active.is_none());
+    assert!(app.view.waterfall.is_some());
+
+    // Privacy toggles live while keeping Waterfall open.
+    let before_privacy = app.view.privacy;
+    app.input(Key::Privacy)?;
+    assert_eq!(app.view.privacy, !before_privacy);
+    assert!(app.view.waterfall.is_some());
+
+    // Press N inside Waterfall switches cleanly into Providers overlay.
+    app.input(Key::Endpoints)?;
+    assert!(app.view.waterfall.is_none());
+    assert!(app.view.endpoints.is_some());
+    app.input(Key::Escape)?;
+    assert!(app.view.endpoints.is_none());
+
+    // Reopen Waterfall and close with F.
+    app.input(Key::Waterfall)?;
+    assert!(app.view.waterfall.is_some());
+    app.input(Key::Waterfall)?;
+    assert!(app.view.waterfall.is_none());
+    Ok(())
+}

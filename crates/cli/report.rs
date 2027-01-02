@@ -274,7 +274,7 @@ pub fn preview(
     json_line(&doc)
 }
 
-pub fn history_stats(
+pub(crate) fn history_stats(
     settings: &Settings,
     limit: usize,
     format: Format,
@@ -365,7 +365,7 @@ pub fn history_stats(
     Ok(())
 }
 
-pub fn watch_summary_json(
+pub(crate) fn watch_summary_json(
     settings: &Settings,
     interval_secs: u64,
     iterations: u16,
@@ -401,7 +401,7 @@ pub fn watch_summary_json(
     response(&doc, u8::from(!all_passed))
 }
 
-pub fn stream_watch_summary(
+pub(crate) fn stream_watch_summary(
     settings: &Settings,
     interval_secs: u64,
     iterations: u16,
@@ -420,7 +420,7 @@ pub fn stream_watch_summary(
     }))
 }
 
-pub fn watch_summary_text(settings: &Settings, runs: &[Run]) -> Result<()> {
+pub(crate) fn watch_summary_text(settings: &Settings, runs: &[Run]) -> Result<()> {
     let stats = HistoryStats::compute(runs, settings.private);
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -586,7 +586,7 @@ pub fn result(
     result_with_header(row, settings, format, sla, stream, run_id, true)
 }
 
-pub fn result_with_header(
+pub(crate) fn result_with_header(
     row: &Run,
     settings: &Settings,
     format: Format,

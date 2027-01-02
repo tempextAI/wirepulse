@@ -17,6 +17,7 @@ pub enum Key {
     Tab,
     Hops,
     Insights,
+    Waterfall,
     LoadedLatency,
     Size,
     Up,
@@ -64,9 +65,10 @@ fn command(key: KeyEvent) -> Option<Key> {
         KeyCode::Char('n' | 'N') => Key::Endpoints,
         KeyCode::Char('a' | 'A') => Key::Harness,
         KeyCode::Char('m' | 'M') => Key::Models,
-        KeyCode::Tab | KeyCode::Char('f' | 'F' | ']') => Key::Tab,
+        KeyCode::Tab | KeyCode::Char(']') => Key::Tab,
         KeyCode::Char('o' | 'O') => Key::Hops,
         KeyCode::Char('i' | 'I') => Key::Insights,
+        KeyCode::Char('f' | 'F') => Key::Waterfall,
         KeyCode::Char('l' | 'L') => Key::LoadedLatency,
         KeyCode::Char('s' | 'S') => Key::Size,
         KeyCode::Char('q' | 'Q') => Key::Quit,
@@ -190,7 +192,7 @@ mod tests {
                 Key::Harness,
                 Key::Models,
                 Key::Back,
-                Key::Tab,
+                Key::Waterfall,
                 Key::Tab,
                 Key::Hops
             ]
@@ -289,5 +291,27 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn waterfall_key_maps_f_and_rejects_modified_ctrl_f() {
+        let lower = KeyEvent {
+            code: KeyCode::Char('f'),
+            event_type: KeyEventType::Press,
+            modifiers: 0,
+        };
+        let upper = KeyEvent {
+            code: KeyCode::Char('F'),
+            event_type: KeyEventType::Press,
+            modifiers: 0,
+        };
+        let ctrl_f = KeyEvent {
+            code: KeyCode::Char('f'),
+            event_type: KeyEventType::Press,
+            modifiers: 4,
+        };
+        assert_eq!(command(lower), Some(Key::Waterfall));
+        assert_eq!(command(upper), Some(Key::Waterfall));
+        assert_eq!(command(ctrl_f), None);
     }
 }

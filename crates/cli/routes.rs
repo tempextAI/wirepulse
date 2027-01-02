@@ -185,7 +185,7 @@ pub fn list(settings: &Settings, structured: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn probe_all(args: &Options, settings: &Settings) -> Result<ExitCode> {
+pub(crate) async fn probe_all(args: &Options, settings: &Settings) -> Result<ExitCode> {
     // 1 warmup + 3 scored requests per route (matches wirepulse_engine::probe_route_latency).
     const REQUESTS_PER_ROUTE: u64 = 4;
     let routes = match args.route {

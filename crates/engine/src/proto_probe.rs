@@ -16,7 +16,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 
@@ -302,15 +302,16 @@ fn fail_proto(
     }
 }
 
-async fn read_h2_settings(
-    tls_stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
-) -> (Option<H2Settings>, Option<f64>) {
+async fn read_h2_settings<S>(stream: &mut S) -> (Option<H2Settings>, Option<f64>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let h2_start = Instant::now();
     let mut init = Vec::with_capacity(H2_CLIENT_PREFACE.len() + H2_EMPTY_SETTINGS.len());
     init.extend_from_slice(H2_CLIENT_PREFACE);
     init.extend_from_slice(H2_EMPTY_SETTINGS);
     let mut parsed = None;
-    if tokio::time::timeout(SAMPLE_TIMEOUT, tls_stream.write_all(&init))
+    if tokio::time::timeout(SAMPLE_TIMEOUT, stream.write_all(&init))
         .await
         .is_ok_and(|r| r.is_ok())
     {
@@ -322,7 +323,7 @@ async fn read_h2_settings(
             if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(remaining, tls_stream.read(&mut chunk)).await {
+            match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => {
                     let take = n.min(MAX_H2_READ_BYTES - buf.len());
@@ -337,7 +338,7 @@ async fn read_h2_settings(
         let mut bye = Vec::with_capacity(H2_SETTINGS_ACK.len() + H2_GOAWAY_NO_ERROR.len());
         bye.extend_from_slice(H2_SETTINGS_ACK);
         bye.extend_from_slice(H2_GOAWAY_NO_ERROR);
-        drop(tokio::time::timeout(Duration::from_millis(250), tls_stream.write_all(&bye)).await);
+        drop(tokio::time::timeout(Duration::from_millis(250), stream.write_all(&bye)).await);
     }
     let elapsed = parsed
         .is_some()
@@ -653,6 +654,81 @@ mod tests {
         .await;
         assert!(!proxied.ok);
         assert_eq!(proxied.error_class, Some(ProbeErrorClass::Proxy));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_grease_helpers_and_h2_read_bound_edges() -> Result<(), String> {
+        let dcid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let pkt = build_quic_grease_initial(dcid);
+        assert_eq!(pkt.len(), QUIC_INITIAL_MIN_BYTES);
+        assert_eq!(pkt[0] & 0x80, 0x80);
+        assert_eq!(&pkt[1..5], &[0x0a, 0x0a, 0x0a, 0x0a]);
+        assert_eq!(&pkt[6..14], &dcid);
+
+        assert_eq!(format_quic_version(0x0000_0001), "quic-v1");
+        assert_eq!(format_quic_version(0x6b33_43cf), "quic-v2");
+        assert_eq!(format_quic_version(0x1234_5678), "0x12345678");
+
+        let mut vn = vec![0x80, 0, 0, 0, 0, 0, 8];
+        vn.extend_from_slice(&dcid);
+        vn.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+        assert_eq!(
+            parse_quic_version_negotiation(&vn, &dcid),
+            Some(vec!["quic-v1".to_owned()])
+        );
+        // Negative controls: mismatched DCID and truncated buffer must fail closed.
+        assert!(parse_quic_version_negotiation(&vn, &[0u8; 8]).is_none());
+        assert!(parse_quic_version_negotiation(&vn[..6], &dcid).is_none());
+
+        // Exercise MAX_H2_READ_BYTES directly through read_h2_settings on duplex streams:
+        // SETTINGS ending at MAX - 1 and exact MAX succeed; ending at MAX + 1 is truncated -> None.
+        let mut settings_frame = vec![0x00, 0x00, 6, 0x04, 0x00, 0, 0, 0, 0];
+        settings_frame.extend_from_slice(&[0x00, 0x03, 0x00, 0x00, 0x00, 100]);
+        for (total_len, expect_some) in [
+            (MAX_H2_READ_BYTES - 1, true),
+            (MAX_H2_READ_BYTES, true),
+            (MAX_H2_READ_BYTES + 1, false),
+        ] {
+            let pad_len = total_len - settings_frame.len() - 9;
+            let mut payload = Vec::with_capacity(total_len);
+            payload.extend_from_slice(&[
+                (pad_len >> 16) as u8,
+                (pad_len >> 8) as u8,
+                pad_len as u8,
+                0x00,
+                0x00,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            payload.resize(9 + pad_len, 0u8);
+            payload.extend_from_slice(&settings_frame);
+            assert_eq!(payload.len(), total_len);
+
+            let (mut client, mut server) = tokio::io::duplex(MAX_H2_READ_BYTES + 1024);
+            let srv = tokio::spawn(async move {
+                let mut preface = vec![0u8; H2_CLIENT_PREFACE.len() + H2_EMPTY_SETTINGS.len()];
+                drop(server.read_exact(&mut preface).await);
+                drop(server.write_all(&payload).await);
+                drop(server.shutdown().await);
+            });
+            let (parsed, _elapsed) = read_h2_settings(&mut client).await;
+            let _ = srv.await;
+            if expect_some {
+                assert_eq!(
+                    parsed.and_then(|s| s.max_concurrent_streams),
+                    Some(100),
+                    "expected H2 settings at byte length {total_len}"
+                );
+            } else {
+                assert!(
+                    parsed.is_none(),
+                    "negative control: H2 settings ending at MAX_H2_READ_BYTES + 1 must be cut off"
+                );
+            }
+        }
         Ok(())
     }
 }

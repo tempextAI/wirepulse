@@ -149,7 +149,7 @@ impl Transfers {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn with_probes_for_endpoint(
+    pub(crate) fn with_probes_for_endpoint(
         origin: &str,
         is_peer: bool,
         pinned: Option<(&str, SocketAddr)>,

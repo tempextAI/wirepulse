@@ -4,25 +4,25 @@ class Wirepulse < Formula
   desc "Terminal internet speed, AI endpoint quality, model verification, provider quotas, and MCP tool"
   homepage "https://github.com/tempextAI/wirepulse"
   license "Apache-2.0"
-  version "1.8.0"
+  version "1.9.0"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/tempextAI/wirepulse/releases/download/v1.8.0/wirepulse-v1.8.0-aarch64-apple-darwin.tar.gz"
-      sha256 "84eaef1145e67237ddf2f657d6995063b24aeff8b28a2cddfe305678bdef1035"
+      url "https://github.com/tempextAI/wirepulse/releases/download/v1.9.0/wirepulse-v1.9.0-aarch64-apple-darwin.tar.gz"
+      sha256 "ca665ac597bdd72d5d04c29b7cec7e4b067b1eb41c872a330b16f49620c2c083"
     else
-      url "https://github.com/tempextAI/wirepulse/releases/download/v1.8.0/wirepulse-v1.8.0-x86_64-apple-darwin.tar.gz"
-      sha256 "bfd46f88ba35b783f2b8254e64e3a432bdd377a540561bf7a0d44c6b8854bdce"
+      url "https://github.com/tempextAI/wirepulse/releases/download/v1.9.0/wirepulse-v1.9.0-x86_64-apple-darwin.tar.gz"
+      sha256 "193bbc6448efbdc20d9f5d777dc06f070e21cfc7a664de49576d92f1ebfc32b8"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/tempextAI/wirepulse/releases/download/v1.8.0/wirepulse-v1.8.0-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "793e5c264bcf76a370a269cdb25feb0f2fda3e06ac24b64e48e6a4245eead1ae"
+      url "https://github.com/tempextAI/wirepulse/releases/download/v1.9.0/wirepulse-v1.9.0-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "04bea1222e33493cf90ff46c4d943aa51289a52905c5740a49d3d233497f38f6"
     else
-      url "https://github.com/tempextAI/wirepulse/releases/download/v1.8.0/wirepulse-v1.8.0-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "c945bcea40bd1afa91e80c6df90eef8e4e15bf08a881cb8c9760216b7d54a5c6"
+      url "https://github.com/tempextAI/wirepulse/releases/download/v1.9.0/wirepulse-v1.9.0-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "3b4e4506e5311acfc7e90bb9396333ad6d6c26fa5e51f1abfe12d4f98206d7d1"
     end
   end
 
@@ -35,7 +35,7 @@ class Wirepulse < Formula
   end
 
   test do
-    assert_match "wirepulse 1.8.0", shell_output("#{bin}/wirepulse --version")
+    assert_match "wirepulse 1.9.0", shell_output("#{bin}/wirepulse --version")
     doctor = shell_output("#{bin}/wirepulse --doctor --offline")
     assert_match '"ok":true', doctor
     assert_match '"network":"skipped"', doctor

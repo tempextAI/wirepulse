@@ -151,6 +151,7 @@ struct App {
     endpoint_sets: Vec<String>,
     endpoint_set_idx: usize,
     endpoint_hops: bool,
+    last_probe_rows: Vec<EndpointProbeRow>,
 }
 
 impl App {
@@ -227,6 +228,7 @@ impl App {
             endpoint_sets,
             endpoint_set_idx: 0,
             endpoint_hops: false,
+            last_probe_rows: Vec::new(),
             last: Profile::default(),
         };
         app.refresh();
@@ -582,6 +584,8 @@ impl App {
             }
         } else if self.view.endpoints.is_some() {
             self.endpoints_key(key)?;
+        } else if self.view.waterfall.is_some() {
+            return Ok(self.waterfall_key(key));
         } else if let Some(insights) = &mut self.view.insights {
             if !Self::insights_key(insights, key) {
                 self.view.insights = None;
@@ -778,6 +782,7 @@ impl App {
                 )?);
             }
             Key::Endpoints if self.active.is_none() => self.open_endpoints(),
+            Key::Waterfall if self.active.is_none() => self.open_waterfall(),
             Key::Escape if self.active.take().is_some() => {
                 self.browse(self.view.selected);
                 self.view.status = "Cancelled · Press R to try again".into();
@@ -804,6 +809,7 @@ impl App {
             | Key::LoadedLatency
             | Key::Routes
             | Key::Endpoints
+            | Key::Waterfall
             | Key::Harness
             | Key::Models
             | Key::Back
@@ -998,6 +1004,10 @@ impl App {
             host: item.host.clone(),
             qos_score: Some(item.qos.score),
             qos_band: band_short.into(),
+            dns_ms: item.dns_ms,
+            tcp_ms: item.tcp_ms,
+            tls_ms: item.tls_ms,
+            ttfb_ms: item.http_header_ms,
             warm_ms,
             p95_ms: item.p95_ms,
             jitter_ms: item.jitter_ms,
@@ -1022,7 +1032,7 @@ impl App {
                 .map(HarnessKind::as_str)
                 .collect();
             if detected.is_empty() {
-                "No harness on PATH · press F for ai/dev or pass --targets-json".into()
+                "No harness on PATH · press Tab for ai/dev or pass --targets-json".into()
             } else {
                 format!(
                     "Detected {} · press A or R/Enter to check auth, models & probe",
@@ -1233,6 +1243,7 @@ impl App {
                     .iter()
                     .map(Self::outcome_to_row)
                     .collect();
+                self.last_probe_rows = ep.rows.clone();
                 ep.cursor = ep.cursor.min(ep.rows.len().saturating_sub(1));
                 ep.drill = EndpointsDrill::Providers;
                 ep.model_cursor = 0;
@@ -1455,6 +1466,86 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn open_waterfall(&mut self) {
+        let source_rows: Vec<EndpointProbeRow> = if !self.last_probe_rows.is_empty() {
+            self.last_probe_rows.clone()
+        } else if let Some(ep) = &self.view.endpoints {
+            ep.rows.clone()
+        } else {
+            let set_name = self.current_endpoint_set().to_owned();
+            let targets = self.endpoint_targets(&set_name);
+            Self::preview_endpoint_rows(&targets)
+        };
+        let measured = source_rows.iter().any(|r| {
+            r.dns_ms.is_some() || r.tcp_ms.is_some() || r.tls_ms.is_some() || r.ttfb_ms.is_some()
+        });
+        let rows: Vec<wirepulse_dashboard::WaterfallRow> = source_rows
+            .iter()
+            .map(|r| {
+                let parts = [r.dns_ms, r.tcp_ms, r.tls_ms, r.ttfb_ms];
+                let sum: f64 = parts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum();
+                let total_ms = if sum > 0.0 { Some(sum) } else { r.warm_ms };
+                wirepulse_dashboard::WaterfallRow {
+                    label: r.label.clone(),
+                    host: r.host.clone(),
+                    qos_band: r.qos_band.clone(),
+                    dns_ms: r.dns_ms,
+                    tcp_ms: r.tcp_ms,
+                    tls_ms: r.tls_ms,
+                    ttfb_ms: r.ttfb_ms,
+                    total_ms,
+                    status: r.status.clone(),
+                }
+            })
+            .collect();
+        let status = if measured {
+            format!(
+                "Offline phase view · {} endpoint(s) · press N to probe providers",
+                rows.len()
+            )
+        } else {
+            "Offline preview · press N then R to probe providers for [DNS][TCP][TLS][TTFB] timings"
+                .into()
+        };
+        self.view.waterfall = Some(wirepulse_dashboard::WaterfallOverlay {
+            title: "Phase waterfall & SSE strip".into(),
+            rows,
+            cursor: 0,
+            sse: None,
+            status,
+        });
+    }
+
+    fn waterfall_key(&mut self, key: &Key) -> bool {
+        let Some(wf) = &mut self.view.waterfall else {
+            return false;
+        };
+        let last = wf.rows.len().saturating_sub(1);
+        match key {
+            Key::Up => wf.cursor = wf.cursor.saturating_sub(1),
+            Key::Down => wf.cursor = wf.cursor.saturating_add(1).min(last),
+            Key::PageUp => wf.cursor = wf.cursor.saturating_sub(5),
+            Key::PageDown => wf.cursor = wf.cursor.saturating_add(5).min(last),
+            Key::Home => wf.cursor = 0,
+            Key::End => wf.cursor = last,
+            Key::Endpoints => {
+                self.view.waterfall = None;
+                self.open_endpoints();
+            }
+            Key::Privacy => return false,
+            Key::Escape | Key::Waterfall => {
+                self.view.waterfall = None;
+            }
+            _ => {}
+        }
+        true
     }
 
     fn toggle_endpoint_hops(&mut self) {

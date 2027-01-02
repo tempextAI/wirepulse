@@ -347,4 +347,26 @@ traceroute6 to 2001:db8::1 from 2001:db8::2, 20 hops max
         assert_eq!(mapped_args, args);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn trace_hops_on_loopback_stays_local_and_honors_privacy() -> Result<(), &'static str> {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // Always assert the privacy redaction contract directly even on hosts lacking `traceroute`.
+        let mut synthetic =
+            parse_traceroute_output(" 1  127.0.0.1  0.2 ms\n", loopback).ok_or("parse loopback")?;
+        assert_eq!(synthetic.hop_count, 1);
+        assert!(synthetic.reached_target);
+        assert_eq!(synthetic.hops[0].ip.as_deref(), Some("127.0.0.1"));
+        redact_hop_trace(&mut synthetic);
+        assert!(synthetic.hops.iter().all(|h| h.ip.is_none()));
+
+        if let Some(trace) = trace_hops(loopback, true).await {
+            assert!(trace.hop_count <= MAX_HOPS);
+            assert!(
+                trace.hops.iter().all(|h| h.ip.is_none()),
+                "privacy=true must strip every hop IP"
+            );
+        }
+        Ok(())
+    }
 }

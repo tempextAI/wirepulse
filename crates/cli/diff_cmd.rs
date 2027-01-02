@@ -200,7 +200,7 @@ fn load_side(spec: &str, settings: &Settings, privacy: bool) -> Result<(Run, Str
     Ok((run, lbl))
 }
 
-pub fn load_pair(
+pub(crate) fn load_pair(
     settings: &Settings,
     left: Option<&str>,
     right: Option<&str>,

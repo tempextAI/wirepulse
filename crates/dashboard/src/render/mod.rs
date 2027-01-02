@@ -14,6 +14,7 @@ mod metrics;
 mod overlay;
 #[cfg(test)]
 mod tests;
+pub(crate) mod waterfall;
 
 #[inline]
 pub(super) fn col(n: usize) -> u32 {
@@ -447,6 +448,7 @@ impl Canvas<'_> {
                 !active && (saved || view.pending_save.is_some() || view.phase == Phase::Error),
             ),
             ("T", "Trends", saved && !active),
+            ("F", "Flow", !active),
             ("Enter", "Info", saved || view.current.is_some()),
             (nav, if line.w < 84 { "Move" } else { "Browse" }, saved),
         ] {
@@ -594,7 +596,8 @@ pub(super) fn paint_with_scratch(surface: &mut dyn Surface, scratch: &mut Scratc
         || view.confirm_load.is_some()
         || view.routes.is_some()
         || view.insights.is_some()
-        || view.endpoints.is_some();
+        || view.endpoints.is_some()
+        || view.waterfall.is_some();
     if modal {
         canvas.c = c.subdued();
     }
