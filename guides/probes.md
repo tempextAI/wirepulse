@@ -59,7 +59,7 @@ Inside the terminal dashboard, press **`N`** to open the **Providers** overlay (
 
 - **`R`** / **`Enter`**: probe the current set (`ai`, `harness`, `dev`, `feed`, or custom `probe_sets`)
 - **`A`**: discover providers and models from installed harnesses and probe them
-- **`F`**: cycle target sets (`feed`, `ai`, `harness`, `dev`, custom sets)
+- **`Tab`** / **`]`**: cycle target sets (`feed`, `ai`, `harness`, `dev`, custom sets)
 - **`O`**: toggle bounded `--hops` tracing
 - **`Enter`** / **`M`**: drill into a provider's formatted **Models** table (`Model`, `Ctx`, `Out`, `In/Out $/1M`, `Caps`), then press **`Enter`** on any model for a scrollable **Model Detail** spec card (context window, max output, pricing tiers, reasoning/effort levels, temperature settability, tool calling, structured JSON, modalities, and metadata source)
 - **`Esc`** / **`B`**: step back one level or close the overlay

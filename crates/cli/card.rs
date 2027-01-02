@@ -130,7 +130,7 @@ pub(crate) fn load_run_from_input(path: &Path, private: bool) -> Result<Run> {
     Ok(run)
 }
 
-pub fn load_card_run(settings: &Settings, input: Option<&Path>) -> Result<Run> {
+pub(crate) fn load_card_run(settings: &Settings, input: Option<&Path>) -> Result<Run> {
     if let Some(p) = input {
         return load_run_from_input(p, settings.private);
     }
@@ -244,7 +244,7 @@ pub fn render_svg(run: &Run, private: bool) -> String {
 }
 
 #[must_use]
-pub fn render_ansi(run: &Run, private: bool, color: bool) -> String {
+pub(crate) fn render_ansi(run: &Run, private: bool, color: bool) -> String {
     let d = &run.data;
     let resp = responsiveness_for(d);
     let grade = resp

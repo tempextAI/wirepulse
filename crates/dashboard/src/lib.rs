@@ -14,6 +14,7 @@ mod render;
 mod theme;
 
 pub use input::Key;
+pub use render::waterfall::{MAX_SSE_GAPS, allocate_phase_segments, render_sse_burst_bar};
 pub use theme::THEMES;
 
 /// One saved run. Detail values, like profile values, are ready for display.
@@ -84,6 +85,10 @@ pub struct EndpointProbeRow {
     pub host: String,
     pub qos_score: Option<u8>,
     pub qos_band: String,
+    pub dns_ms: Option<f64>,
+    pub tcp_ms: Option<f64>,
+    pub tls_ms: Option<f64>,
+    pub ttfb_ms: Option<f64>,
     pub warm_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub jitter_ms: Option<f64>,
@@ -108,6 +113,40 @@ pub struct EndpointsOverlay {
     pub drill: EndpointsDrill,
     pub model_cursor: usize,
     pub model_detail_offset: usize,
+}
+
+/// One measured endpoint row inside the `[DNS][TCP][TLS][TTFB]` Phase-Waterfall overlay.
+#[derive(Clone, Default)]
+pub struct WaterfallRow {
+    pub label: String,
+    pub host: String,
+    pub qos_band: String,
+    pub dns_ms: Option<f64>,
+    pub tcp_ms: Option<f64>,
+    pub tls_ms: Option<f64>,
+    pub ttfb_ms: Option<f64>,
+    pub total_ms: Option<f64>,
+    pub status: String,
+}
+
+/// Offline SSE inter-event burst cadence summary rendered inside the Phase-Waterfall overlay.
+#[derive(Clone, Default)]
+pub struct SseBurstStrip {
+    pub target_label: String,
+    pub ttfe_ms: Option<f64>,
+    pub buffering_ratio: Option<f64>,
+    pub proxy_buffered: bool,
+    pub inter_event_gaps_ms: Vec<f64>,
+}
+
+/// Interactive Phase-Waterfall (`[DNS][TCP][TLS][TTFB]`) and SSE burst strip modal (`F` key).
+#[derive(Clone, Default)]
+pub struct WaterfallOverlay {
+    pub title: String,
+    pub rows: Vec<WaterfallRow>,
+    pub cursor: usize,
+    pub sse: Option<SseBurstStrip>,
+    pub status: String,
 }
 
 /// Lifecycle phase for the dashboard view.
@@ -188,6 +227,7 @@ pub struct View {
     pub typical: Option<[f64; 3]>,
     pub insights: Option<Insights>,
     pub endpoints: Option<EndpointsOverlay>,
+    pub waterfall: Option<WaterfallOverlay>,
 }
 
 /// Owns the terminal until dropped. Call `draw` again after an idle poll to
@@ -327,6 +367,24 @@ mod tests {
             ),
         ] {
             assert_eq!(depth(&vars), expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn phase_from_engine_maps_known_and_unknown_phases_and_activity() {
+        for (raw, expected, active) in [
+            ("ping", Phase::Ping, true),
+            ("download", Phase::Download, true),
+            ("upload", Phase::Upload, true),
+            ("done", Phase::Done, false),
+            ("error", Phase::Error, false),
+            ("idle", Phase::Idle, false),
+            ("unknown-phase", Phase::Idle, false),
+            ("", Phase::Idle, false),
+        ] {
+            let phase = Phase::from_engine(raw);
+            assert_eq!(phase, expected, "raw={raw:?}");
+            assert_eq!(phase.is_active(), active, "raw={raw:?}");
         }
     }
 }

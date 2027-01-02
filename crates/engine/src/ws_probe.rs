@@ -988,4 +988,85 @@ mod tests {
         assert!(rep.p50_rtt_ms.is_some());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn ws_primitives_and_upgrade_header_cap_boundaries() -> Result<(), String> {
+        // FIPS 180-4 SHA-1 known-answer vector for "abc".
+        assert_eq!(
+            sha1_digest(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let payload = b"ping";
+        let frame = encode_masked_ws_frame(0x9, mask, payload);
+        assert_eq!(frame[0], 0x89);
+        assert_eq!(frame[1], 0x80 | 4);
+        assert_eq!(&frame[2..6], &mask);
+        let unmasked: Vec<u8> = frame[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i & 3])
+            .collect();
+        assert_eq!(unmasked, payload);
+
+        // Exercise MAX_UPGRADE_HEADER_BYTES at MAX - 1, exact MAX, and MAX + 1 (rejected).
+        let policy = ProbePolicy {
+            allow_local: true,
+            allow_insecure_http: true,
+        };
+        for (total_len, should_accept) in [
+            (MAX_UPGRADE_HEADER_BYTES - 1, true),
+            (MAX_UPGRADE_HEADER_BYTES, true),
+            (MAX_UPGRADE_HEADER_BYTES + 1, false),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(MAX_UPGRADE_HEADER_BYTES + 256);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 2048];
+                let n = server.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let key = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                let accept = ws_accept_key(&key);
+                let prefix = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Pad: "
+                );
+                let pad_len = total_len.saturating_sub(prefix.len() + 4);
+                let mut resp = Vec::with_capacity(total_len);
+                resp.extend_from_slice(prefix.as_bytes());
+                resp.resize(prefix.len() + pad_len, b'a');
+                resp.extend_from_slice(b"\r\n\r\n");
+                drop(server.write_all(&resp).await);
+            });
+            let target = parse_ws_target("ws://127.0.0.1:8080/__ws", policy)?;
+            let outcome = perform_ws_upgrade(&mut client, &target).await;
+            let _ = srv.await;
+            if should_accept {
+                let ok = outcome.map_err(|(_, m)| m)?;
+                assert!(
+                    ok.accepted,
+                    "expected acceptance at header length {total_len}"
+                );
+            } else {
+                assert!(
+                    outcome.is_err(),
+                    "negative control: header length {total_len} exceeding MAX_UPGRADE_HEADER_BYTES must fail closed"
+                );
+            }
+        }
+        Ok(())
+    }
 }

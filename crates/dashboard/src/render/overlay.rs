@@ -12,6 +12,10 @@ impl Canvas<'_> {
             self.endpoints(ep, view, w, h);
             return;
         }
+        if let Some(wf) = &view.waterfall {
+            self.waterfall(wf, view, w, h);
+            return;
+        }
         if let Some(report) = &view.insights {
             self.insights(report, w, h);
             return;
@@ -137,7 +141,7 @@ impl Canvas<'_> {
         let (title, tail, width, height, color) = if view.confirm_delete {
             ("Delete run?", "", 50, 9, self.c.alert)
         } else if view.help {
-            ("Keyboard shortcuts", "", 58, 20, self.c.accent)
+            ("Keyboard shortcuts", "", 58, 21, self.c.accent)
         } else {
             let count = row.map_or(0, |r| {
                 col(r
@@ -818,19 +822,24 @@ impl Canvas<'_> {
             ),
             ("Esc", "Cancel / close", "Cancel"),
             ("T", "Speed or latency trends", "Trends"),
+            ("F", "Phase waterfall & SSE strip", "Waterfall"),
             ("C", "Change theme", "Theme"),
             ("P", "Toggle privacy", "Privacy"),
             ("?  H", "Keyboard shortcuts", "Help"),
             ("Q", "Quit", "Quit"),
             ("Ctrl-C", "Interrupt", "Interrupt"),
         ];
-        let short = height < 17;
-        let first = first.below(u32::from(height >= 18));
+        let short = height < 18;
+        let first = first.below(u32::from(height >= 19));
+        let rows_per_col = col(bindings.len().div_ceil(2));
         for (i, &(key, full, compact)) in bindings.iter().enumerate() {
             let row = col(i);
             let line = if short {
                 let col_w = first.w / 2;
-                first.skip(row / 8 * col_w).first(col_w - 1).below(row % 8)
+                first
+                    .skip(row / rows_per_col * col_w)
+                    .first(col_w.saturating_sub(1))
+                    .below(row % rows_per_col)
             } else {
                 first.below(row)
             };
@@ -839,7 +848,7 @@ impl Canvas<'_> {
             self.left(line, key, strong(self.c.accent));
             self.left(line.skip(key_w), action, Style::fg(self.c.text));
         }
-        let end = first.below(height - 1 - u32::from(height >= 18));
+        let end = first.below(height - 1 - u32::from(height >= 19));
         self.center(end, "Esc  Close", strong(self.c.accent));
     }
 }
@@ -853,23 +862,23 @@ fn endpoints_providers_hint(ep: &crate::EndpointsOverlay, view: &View, width: u3
         "Probing providers...  Esc cancel"
     } else if view.offline {
         if selected_has_models {
-            "Enter/M models  F set  Esc close (offline)"
+            "Enter/M models  Tab set  Esc close (offline)"
         } else {
-            "F set  Arrows browse  Esc close (offline)"
+            "Tab set  Arrows browse  Esc close (offline)"
         }
     } else if selected_has_models {
         if width >= 66 {
-            "Enter/M models  R probe  A harness  F set  O hops  Esc"
+            "Enter/M models  R probe  A harness  Tab set  O hops  Esc"
         } else if width >= 48 {
-            "Enter models  R probe  A auth  F set  O hops  Esc"
+            "Enter models  R probe  A auth  Tab set  O hops  Esc"
         } else {
-            "Enter models  R  A  F  Esc"
+            "Enter models  R  A  Tab  Esc"
         }
     } else if width >= 62 {
-        "R/Enter probe  A harness  F set  O hops  Esc close"
+        "R/Enter probe  A harness  Tab set  O hops  Esc close"
     } else if width >= 46 {
-        "R probe  A harness  F set  O hops  Esc"
+        "R probe  A harness  Tab set  O hops  Esc"
     } else {
-        "R probe  A auth  F  O hops  Esc"
+        "R probe  A auth  Tab  O hops  Esc"
     }
 }

@@ -674,4 +674,15 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn default_local_hosts_returns_only_loopback_endpoints() {
+        let hosts = default_local_hosts();
+        assert_eq!(hosts.len(), 3);
+        assert!(hosts.iter().all(|h| h.starts_with("http://127.0.0.1:")));
+        assert!(hosts.iter().any(|h| h.ends_with(":11434")));
+        // Negative controls: default scan list must never contain cloud metadata or public hosts.
+        assert!(hosts.iter().all(|h| !h.contains("169.254.169.254")));
+        assert!(hosts.iter().all(|h| !h.starts_with("https://")));
+    }
 }

@@ -483,4 +483,30 @@ mod tests {
         assert_eq!(rep.error_class, Some(ProbeErrorClass::Transport));
         Ok(())
     }
+
+    #[test]
+    fn extract_jsonrpc_and_measure_tools_schema_tax_handle_json_sse_and_invalid()
+    -> Result<(), String> {
+        let direct =
+            br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a","description":"d"}]}}"#;
+        let parsed = extract_jsonrpc_value(direct).ok_or("expected direct JSON-RPC object")?;
+        let (count, bytes, tokens) = measure_tools_schema_tax(&parsed);
+        assert_eq!(count, 1);
+        assert!(bytes > 10);
+        assert_eq!(tokens, bytes.div_ceil(4));
+
+        let sse =
+            b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
+        let sse_val = extract_jsonrpc_value(sse).ok_or("expected SSE JSON-RPC object")?;
+        assert_eq!(measure_tools_schema_tax(&sse_val), (0, 2, 1));
+
+        // Negative controls: non-object JSON, garbage bytes, and missing tools field.
+        assert!(extract_jsonrpc_value(b"[1,2,3]").is_none());
+        assert!(extract_jsonrpc_value(b"not-json").is_none());
+        assert_eq!(
+            measure_tools_schema_tax(&serde_json::json!({"ok": true})),
+            (0, 0, 0)
+        );
+        Ok(())
+    }
 }

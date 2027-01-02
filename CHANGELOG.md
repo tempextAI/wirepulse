@@ -5,6 +5,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [1.9.0] - 2027-01-01
+
+### Added
+
+- **Interactive TUI Phase-Waterfall and SSE Burst Strip modal (`F` key, `wirepulse-dashboard`):** Press `F` from the dashboard to inspect stacked `[DNS][TCP][TLS][TTFB]` phase bars for cached provider probes alongside an SSE inter-event cadence burst strip (`MAX_SSE_GAPS = 64`, `allocate_phase_segments`, `render_sse_burst_bar`) with leading `BUFFERED`/`SMOOTH` proxy-buffering verdict. Opening never sends network traffic, supports Unicode (`[▓][▒][░][█]`) and ASCII (`[D][C][T][B]`) legends, `--no-color` badge selection, live `P` privacy redaction, `N` switch to Providers, and compact `40 × 12` terminal layout.
+- **Boundary and FFI safety test hardening:** Added exact boundary tests (`MAX - 1`, `MAX`, `MAX + 1`) for HTTP/2 `SETTINGS` read caps, WebSocket upgrade header caps, and SSE `MAX_SSE_GAPS`, direct coverage for MCP JSON-RPC/schema-tax parsing, model catalog helpers, and traceroute hop helpers, tighter internal CLI helper visibility, and RAII-guarded C-ABI panic boundaries in `opentui-term-abi-v1.9.0` with zero new dependencies.
+
+### Fixed
+
+- **Help modal shortcut fit (`wirepulse-dashboard`):** Adjusted Help modal inner height thresholds (`outer = 21`, compact switch below `18`, top padding at `19`) so all 17 keyboard shortcuts including `F` (`Phase waterfall & SSE strip`) and `Ctrl-C` fit cleanly in both tall terminals and `40 × 12` compact mode.
+- **Provider set cycling hint (`wirepulse`):** Aligned empty-harness provider hint to `Tab` (`Tab` / `]` cycles provider sets while `F` opens the Phase-Waterfall modal).
+
 ## [1.8.0] - 2026-12-31
 
 ### Added
